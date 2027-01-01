@@ -1,0 +1,937 @@
+Option Explicit
+
+'=============================================================================
+' modBackupAuto (v3.4 - 2026-11-16)
+'
+' v3.4 (2026-11-16) : audit 11/2026 - F0-04, F0-05 (choix A), F1-10 :
+'   reprend, a partir du fichier de Code\ (v3.2), la v3.3 du 26/10 livree
+'   en zip mais jamais arrivee dans Code\ ni dans Outlook (numero 3.3 non
+'   reutilise) :
+'   (1) rubans exportes (.exportedUI) lus dans <outil>\Code\Interface\Rubans
+'       (modConfig.VBADir), puis Code\ a plat, puis le Bureau (ancien
+'       emplacement) : premier dossier qui en contient ;
+'   (2) classeur des campagnes (modConfig.CampaignWorkbookPath) ajoute aux
+'       classeurs copies ;
+'   (3) registre : sections ClassicOutlookToolkit\Paths (dossier de l'outil)
+'       et \Options, Toolkit\QuickStart, \ContactEnrich, \CmdChannel,
+'       MailResponseTracker\Relink, \RepairFail ajoutees (toutes les sections
+'       ecrites par le code au 16/11) ;
+'   (4) recapitulatif : nombre de fichiers par section ; ligne d'ERREUR au
+'       journal pour une section vide ; classeur present mais non copie
+'       nomme dans le recapitulatif ; projet VBA introuvable = echec de la
+'       sauvegarde (mois non marque, nouvel essai au prochain demarrage),
+'       comme l'etait deja une copie ratee du projet ;
+'   (5) F0-05 : taille du projet VBA (VbaProject.OTM) dans le recapitulatif,
+'       alerte au-dela de OTM_ALERT_MB (journal + toast une fois par
+'       sauvegarde) : le fichier ne se nettoie jamais seul ;
+'   (6) F1-10 : recapitulatif mensuel journalise sur UNE ligne (avant :
+'       8 lignes sans date ni niveau) ; en-tete et texte de RunBackupNow a
+'       jour (dossier Sorties, 7 branches de registre, retention lue dans
+'       config.ini).
+'   PREREQUIS COMPILATION : modConfig v3.17 (VBADir, CampaignWorkbookPath).
+'
+' v3.2 (2026-08-22) : revue UX pop-ups + traduction.
+'   (a) Le recapitulatif de SUCCES passe en toast : aucune decision a
+'       prendre, et le detail (summary) part dans debug.log ou il reste
+'       consultable. Le recapitulatif d'ECHEC PARTIEL reste MODAL a dessein
+'       - un backup incomplet doit etre vu, sinon on croit disposer d'une
+'       sauvegarde qu'on n'a pas. C'est exactement le cas ou un toast
+'       serait une regression.
+'   (b) Le titre de fenetre "Backup automatique" etait en dur a 6 endroits :
+'       factorise dans UiTitle() et passe par T().
+'   (c) MOD_VERSION / ModVersion ajoutes (le module n'en avait pas).
+'   Dependance ajoutee : modUi.
+'
+' v3.1 (2026-07-11)
+' v3.1 (2026-07-11) : retour HONNETE de DoFullBackup - la moindre section
+'   en ECHEC dans le recap => False (avant : True inconditionnel, le mois
+'   pouvait etre marque sauvegarde avec une section non copiee).
+' v3 (2026-07-05) : lecture config via getter modConfig.BackupRetentionMonths()
+' (EnsureLoaded-safe) au lieu de la globale g_ en direct.
+' Purpose (EN): monthly automatic backup of the whole Outlook VBA ecosystem
+'   (VbaProject.OTM, ribbon UI files, Excel referentials, a registry export and
+'   the QuickMove caches) into a YYYY-MM folder under the toolkit Output
+'   folder (<toolkit>\Sorties\Sauvegardes\Auto). Triggered
+'   idempotently from Application_Startup via a registry "LastRunMonth" flag so
+'   it runs at most once per calendar month. Folders beyond the retention count
+'   (modConfig.BackupRetentionMonths()) are pruned.
+'
+' Sauvegarde automatique mensuelle de l'environnement VBA Outlook + tous
+' les artefacts persistants associes (rubans, referentiels Excel, settings
+' registry, caches QuickMove).
+'
+'
+' Declenchement : appel depuis Application_Startup via
+'     modBackupAuto.RunMonthlyBackupIfNeeded
+' La sub teste un flag registry "LastRunMonth" : si le mois courant est
+' different, elle lance le backup et met a jour le flag. Donc au plus
+' une execution par mois civil, sur le premier demarrage du mois.
+'
+' Dossier racine : <outil>\Sorties\Sauvegardes\Auto\YYYY-MM\
+' (modConfig.MacroVBADir ; ancien emplacement : Bureau\Macro VBA\Outlook).
+' Avec sous-dossiers OTM, Ribbon_Active, Ribbon_Exported, Excel, Registry,
+' QuickMove. Chaque sous-dossier contient les fichiers source COPIES tels
+' quels (nom de fichier inchange).
+'
+' Retention : modConfig.BackupRetentionMonths() dossiers Auto conserves
+' (cle BackupRetentionMonths de config.ini, 12 par defaut), les plus
+' anciens sont supprimes.
+'
+' Points d'entree publics :
+'   - RunMonthlyBackupIfNeeded : appel idempotent depuis Application_Startup
+'   - RunBackupNow             : force un backup immediat (toujours, ignore
+'                                le flag mensuel - ecrase le dossier du mois)
+'   - ResetMonthlyFlag         : efface le flag pour forcer un re-trigger
+'   - OpenBackupsFolder     : ouvre le dossier racine dans l'Explorateur
+'
+' Module utilise modConfig (DesktopPath, AppDataOutlookPath, TimeTrackingPath,
+' MailTrackingPath) et modDebugLog conformement a la convention projet.
+'=============================================================================
+
+Private Const MOD_NAME As String = "BackupAuto"
+Private Const MOD_VERSION As String = "v3.4 - 2026-11-16"
+
+' v3.4 (F0-04) : rubans exportes, relatifs a modConfig.VBADir() (<outil>\Code).
+Private Const RIBBON_EXPORT_SUBDIR As String = "Interface\Rubans"
+
+' v3.4 (F0-05, choix A) : taille du projet VBA au-dela de laquelle la
+' sauvegarde alerte (Mo). Le fichier grossit de collage en collage et ne
+' se nettoie jamais seul (3,9 Mo en mai, 20,3 Mo en novembre 2026).
+Private Const OTM_ALERT_MB As Long = 25
+
+' Sous-dossier de backup, relatif a modConfig.MacroVBADir() (pack v3 - D11 :
+' le segment "Macro VBA\Outlook" n'est plus duplique ici).
+Private Const BACKUP_ROOT_SUBDIR As String = "Sauvegardes\Auto"
+
+' Pack v3 (A12) : TOUTES les branches registre du toolkit (avant : 3 sur 7).
+' Une branche = un nom d'application VBA (SaveSetting) ; les sections sont
+' enumerees a l'execution via GetAllSettings, aucun processus lance.
+Private Const REG_APPS As String = "QuickMove|Outlook_Calendrier|BackupAuto|Toolkit|FolderScan|MailResponseTracker|ClassicOutlookToolkit"
+
+' Nom du fichier OTM source
+Private Const OTM_NAME As String = "VbaProject.OTM"
+
+' Retention : nombre de dossiers Auto conserves (les plus recents).
+' Externalise dans config.ini : modConfig.BackupRetentionMonths()
+' (RetentionBackupMois, defaut 12).
+
+' Cle registry pour le flag "dernier mois execute"
+Private Const REG_APP As String = "BackupAuto"
+Private Const REG_SECTION As String = "Schedule"
+Private Const REG_KEY_LASTMONTH As String = "LastRunMonth"
+
+' v3.4 (F0-05) : taille (Mo) du VbaProject.OTM copie par la sauvegarde en
+' cours ; 0 si non copie.
+Private mOtmSizeMB As Double
+
+'=============================================================================
+' RunMonthlyBackupIfNeeded
+' A appeler depuis Application_Startup. Lance le backup uniquement si le
+' mois courant n'a pas encore ete sauvegarde.
+'=============================================================================
+
+'=============================================================================
+' ModVersion - version REELLEMENT chargee dans le VBE.
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'=============================================================================
+' UiTitle - titre de fenetre localise (etait en dur "Backup automatique").
+'=============================================================================
+Private Function UiTitle() As String
+    UiTitle = T("Backup automatique", "Automatic backup")
+End Function
+
+Public Sub RunMonthlyBackupIfNeeded()
+    On Error GoTo ErrH
+
+    Dim currentMonth As String
+    currentMonth = Format(Now, "YYYY-MM")
+
+    Dim lastMonth As String
+    lastMonth = GetSetting(REG_APP, REG_SECTION, REG_KEY_LASTMONTH, "")
+
+    If lastMonth = currentMonth Then
+        modDebugLog.DTrace MOD_NAME, "Skip: deja execute pour " & currentMonth
+        Exit Sub
+    End If
+
+    modDebugLog.DInfo MOD_NAME, "Lancement backup mensuel (mois courant " & _
+        currentMonth & ", dernier " & IIf(Len(lastMonth) = 0, "jamais", lastMonth) & ")"
+
+    Dim summary As String
+    If DoFullBackup(summary) Then
+        SaveSetting REG_APP, REG_SECTION, REG_KEY_LASTMONTH, currentMonth
+        ' v3.4 (F1-10) : une seule ligne (avant : 8 lignes sans date ni niveau).
+        modDebugLog.DInfo MOD_NAME, "Backup mensuel termine: " & Replace(summary, vbCrLf, " | ")
+    Else
+        modDebugLog.DError MOD_NAME, "Backup mensuel echoue, flag non pose : " & Replace(summary, vbCrLf, " | ")
+    End If
+    Exit Sub
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "RunMonthlyBackupIfNeeded err " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+'=============================================================================
+' RunBackupNow
+' Force un backup immediat, ignore le flag mensuel. Affiche un MsgBox.
+' Si appele plusieurs fois dans le meme mois, ecrase le dossier du mois.
+'=============================================================================
+Public Sub RunBackupNow()
+    On Error GoTo ErrH
+
+    ' Modal explicatif avant lancement (annulable).
+    Dim destRoot As String
+    destRoot = GetBackupRoot()
+    If MsgBox( _
+        T("Backup mensuel COMPLET.", "Full monthly backup.") & vbCrLf & vbCrLf & _
+        T("Instantane global de tout l'ecosysteme :", "Global snapshot of the whole ecosystem:") & vbCrLf & _
+        T(" - VbaProject.OTM (code VBA)", " - VbaProject.OTM (VBA code)") & vbCrLf & _
+        T(" - fichiers UI du ruban", " - ribbon UI files") & vbCrLf & _
+        T(" - classeurs Excel (suivi de temps, suivi des mails, campagnes)", " - Excel workbooks (time tracking, mail tracking, campaigns)") & vbCrLf & _
+        T(" - export registre", " - registry export") & vbCrLf & _
+        T(" - cache QuickMove", " - QuickMove cache") & vbCrLf & vbCrLf & _
+        T("Structure YYYY-MM, r~etention ", "YYYY-MM structure, retention ") & modConfig.BackupRetentionMonths() & _
+        T(" mois.", " months.") & vbCrLf & vbCrLf & _
+        T("Destination :", "Destination:") & vbCrLf & destRoot & vbCrLf & vbCrLf & _
+        T("Lancer le backup complet ?", "Run the full backup?"), _
+        vbQuestion + vbOKCancel + vbDefaultButton1, _
+        UiTitle()) <> vbOK Then
+        Exit Sub
+    End If
+
+    Dim summary As String
+    If DoFullBackup(summary) Then
+        ' On met aussi a jour le flag pour eviter un double-trigger le meme mois
+        SaveSetting REG_APP, REG_SECTION, REG_KEY_LASTMONTH, Format(Now, "YYYY-MM")
+        ' v3.2 : recapitulatif en toast - aucune decision a prendre. Le
+        ' detail (summary) part dans le log, ou il reste consultable.
+        modDebugLog.DInfo MOD_NAME, "Backup OK : " & Replace(summary, vbCrLf, " | ")
+        modUi.Toast T("Backup termin~e.", "Backup done."), uiSuccess, True
+    Else
+        ' Erreurs : reste MODAL. Un backup partiel doit etre vu, sinon on
+        ' croit disposer d'une sauvegarde qu'on n'a pas.
+        modUi.Fail T("Backup termin~e avec erreurs. Voir debug.log.", _
+                     "Backup done with errors. See debug.log.") & vbCrLf & vbCrLf & summary, _
+                   UiTitle()
+    End If
+    Exit Sub
+
+ErrH:
+    modUi.Fail T("Erreur: ", "Error: ") & Err.Number & " - " & Err.Description, UiTitle()
+End Sub
+
+'=============================================================================
+' ResetMonthlyFlag
+' Supprime le flag pour forcer un nouveau trigger au prochain Startup.
+'=============================================================================
+Public Sub ResetMonthlyFlag()
+    On Error Resume Next
+    DeleteSetting REG_APP, REG_SECTION, REG_KEY_LASTMONTH
+    On Error GoTo 0
+    modUi.Toast T("Flag reset. Le prochain d~emarrage Outlook lancera un backup.", _
+                  "Flag reset. The next Outlook startup will run a backup."), uiInfo
+End Sub
+
+'=============================================================================
+' OpenBackupsFolder
+' Ouvre le dossier racine des backups Auto dans l'Explorateur Windows.
+'=============================================================================
+Public Sub OpenBackupsFolder()
+    On Error Resume Next
+    Dim p As String
+    p = GetBackupRoot()
+    If Len(p) = 0 Then Exit Sub
+
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FolderExists(p) Then
+        MsgBox T("Aucun dossier de backup encore cr~e~e:", "No backup folder created yet:") & vbCrLf & p, _
+               vbInformation, UiTitle()
+        Exit Sub
+    End If
+
+    shell "explorer.exe """ & p & """", vbNormalFocus
+    On Error GoTo 0
+End Sub
+
+'=============================================================================
+' DoFullBackup
+' Coeur : execute tous les backups, renvoie True si OK, False si erreurs.
+' summary recoit un recap multi-lignes pour MsgBox/log.
+'=============================================================================
+Private Function DoFullBackup(ByRef summary As String) As Boolean
+    DoFullBackup = False
+    summary = ""
+    mOtmSizeMB = 0
+
+    ' --- Preparation du dossier mensuel ---
+    Dim monthStamp As String
+    monthStamp = Format(Now, "YYYY-MM")
+
+    Dim sessionDir As String
+    sessionDir = GetBackupRoot() & "\" & monthStamp
+    If Not EnsureFolder(sessionDir) Then
+        summary = "ECHEC creation dossier: " & sessionDir
+        Exit Function
+    End If
+
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    Dim totalFiles As Long
+    Dim totalKb As Double
+    Dim sectionLine As String
+
+    ' === 1. VbaProject.OTM ===========================================
+    sectionLine = BackupOTM(sessionDir, totalFiles, totalKb, fso)
+    summary = summary & sectionLine & vbCrLf
+
+    ' === 2. Rubans actifs (.officeUI) =================================
+    sectionLine = BackupRibbonActive(sessionDir, totalFiles, totalKb, fso)
+    summary = summary & sectionLine & vbCrLf
+
+    ' === 3. Rubans exportes (.exportedUI de Code\Interface\Rubans) ====
+    sectionLine = BackupRibbonExported(sessionDir, totalFiles, totalKb, fso)
+    summary = summary & sectionLine & vbCrLf
+
+    ' === 4. Referentiels Excel ========================================
+    sectionLine = BackupExcelRefs(sessionDir, totalFiles, totalKb, fso)
+    summary = summary & sectionLine & vbCrLf
+
+    ' === 5. Registry settings =========================================
+    sectionLine = BackupRegistrySettings(sessionDir, totalFiles, totalKb, fso)
+    summary = summary & sectionLine & vbCrLf
+
+    ' === 6. Caches QuickMove ==========================================
+    sectionLine = BackupQuickMoveCache(sessionDir, totalFiles, totalKb, fso)
+    summary = summary & sectionLine & vbCrLf
+
+    ' === Recap ========================================================
+    summary = summary & vbCrLf & _
+              "Total: " & totalFiles & " fichier(s), " & _
+              Format(totalKb, "#,##0") & " Ko" & vbCrLf & _
+              "Dossier: " & sessionDir
+
+    ' === Retention ====================================================
+    PurgeOldBackups fso
+
+    ' v3.4 (F0-05, choix A) : alerte de taille du projet VBA. Le toast est
+    ' une alerte utile (rien a decider tout de suite) : une fois par
+    ' sauvegarde, donc au plus une fois par mois en automatique.
+    If mOtmSizeMB > OTM_ALERT_MB Then
+        modUi.Toast T("Le projet VBA d'Outlook p~fse ", "The Outlook VBA project weighs ") & Format(mOtmSizeMB, "0.0") & _
+                    T(" Mo (seuil ", " MB (threshold ") & OTM_ALERT_MB & _
+                    T(" Mo) : envisager un nettoyage (repartir d'un fichier neuf et recoller le code).", _
+                      " MB): consider a clean-up (start from a fresh file and paste the code again)."), _
+                    uiWarn, False
+    End If
+
+    ' v3.1 : retour honnete - la moindre section en ECHEC => False.
+    DoFullBackup = (InStr(1, summary, "ECHEC", vbTextCompare) = 0)
+End Function
+
+'=============================================================================
+' Section 1 : OTM
+'=============================================================================
+Private Function BackupOTM(ByVal sessionDir As String, _
+                           ByRef totalFiles As Long, ByRef totalKb As Double, _
+                           ByVal fso As Object) As String
+    Dim subDir As String
+    subDir = sessionDir & "\OTM"
+    If Not EnsureFolder(subDir) Then
+        BackupOTM = "[OTM] ECHEC creation dossier"
+        Exit Function
+    End If
+
+    ' v3.4 (F0-04) : projet VBA introuvable = ECHEC (avant : sauvegarde
+    ' comptee reussie sans le code ; une copie ratee echouait deja).
+    Dim srcPath As String
+    srcPath = modConfig.AppDataOutlookPath() & "\" & OTM_NAME
+    If Not fso.fileExists(srcPath) Then
+        BackupOTM = "[OTM] ECHEC introuvable: " & srcPath
+        modDebugLog.DError MOD_NAME, "OTM introuvable: " & srcPath
+        Exit Function
+    End If
+
+    Dim destPath As String
+    destPath = subDir & "\" & fso.GetFileName(srcPath)
+
+    On Error Resume Next
+    fso.CopyFile srcPath, destPath, True
+    If Err.Number <> 0 Then
+        Dim msg As String
+        msg = "[OTM] ECHEC copie: " & Err.Description
+        modDebugLog.DError MOD_NAME, msg
+        Err.Clear
+        On Error GoTo 0
+        BackupOTM = msg
+        Exit Function
+    End If
+    On Error GoTo 0
+
+    Dim szKb As Double
+    szKb = fso.GetFile(destPath).size / 1024
+    totalFiles = totalFiles + 1
+    totalKb = totalKb + szKb
+
+    ' v3.4 (F0-05) : taille du projet et alerte au-dela du seuil.
+    mOtmSizeMB = szKb / 1024
+    BackupOTM = "[OTM] OK (1 fichier, " & Format(szKb, "#,##0") & " Ko = " & _
+                Format(mOtmSizeMB, "0.0") & " Mo)"
+    If mOtmSizeMB > OTM_ALERT_MB Then
+        BackupOTM = BackupOTM & " - ALERTE taille > " & OTM_ALERT_MB & " Mo"
+        modDebugLog.DError MOD_NAME, "Projet VBA volumineux : " & Format(mOtmSizeMB, "0.0") & _
+            " Mo (seuil " & OTM_ALERT_MB & " Mo) - nettoyage a envisager"
+    End If
+End Function
+
+'=============================================================================
+' Section 2 : Rubans actifs (.officeUI dans %LOCALAPPDATA%\Microsoft\Office)
+'
+' Outlook Classic stocke les personnalisations du ruban dans:
+'   olkexplorer.officeUI         (fenetre principale Courrier/Calendrier)
+'   olkaddritem.officeUI         (lecture mail)
+'   olkmailitem.officeUI         (composition mail)
+'   olkapptitem.officeUI         (rendez-vous)
+'   olkmtgitem.officeUI          (reunion)
+'   olksrchitem.officeUI         (recherche)
+'   olktaskitem.officeUI         (tache)
+'   olknoteitem.officeUI         (note)
+'   olkcontactitem.officeUI      (contact)
+' On copie tous les .officeUI presents, sans hypothese sur la liste exacte.
+'=============================================================================
+Private Function BackupRibbonActive(ByVal sessionDir As String, _
+                                    ByRef totalFiles As Long, ByRef totalKb As Double, _
+                                    ByVal fso As Object) As String
+    Dim subDir As String
+    subDir = sessionDir & "\Ribbon_Active"
+    If Not EnsureFolder(subDir) Then
+        BackupRibbonActive = "[Ribbon_Active] ECHEC creation dossier"
+        Exit Function
+    End If
+
+    Dim srcDir As String
+    srcDir = Environ("LOCALAPPDATA") & "\Microsoft\Office"
+    If Not fso.FolderExists(srcDir) Then
+        BackupRibbonActive = "[Ribbon_Active] dossier source absent: " & srcDir
+        Exit Function
+    End If
+
+    Dim count As Long
+    Dim sumKb As Double
+    Dim folderObj As Object
+    Set folderObj = fso.GetFolder(srcDir)
+
+    Dim f As Object
+    Dim destPath As String
+
+    On Error Resume Next
+    For Each f In folderObj.files
+        If LCase(fso.GetExtensionName(f.name)) = "officeui" Then
+            destPath = subDir & "\" & f.name
+            fso.CopyFile f.path, destPath, True
+            If Err.Number = 0 Then
+                count = count + 1
+                sumKb = sumKb + (f.size / 1024)
+            Else
+                modDebugLog.DError MOD_NAME, "Ribbon_Active err sur " & f.name & ": " & Err.Description
+                Err.Clear
+            End If
+        End If
+    Next f
+    On Error GoTo 0
+
+    totalFiles = totalFiles + count
+    totalKb = totalKb + sumKb
+
+    If count = 0 Then
+        BackupRibbonActive = "[Ribbon_Active] aucun .officeUI trouve dans " & srcDir
+        modDebugLog.DError MOD_NAME, "Section Ribbon_Active vide : aucun .officeUI dans " & srcDir   ' v3.4 (F0-04)
+    Else
+        BackupRibbonActive = "[Ribbon_Active] OK (" & count & " fichier(s), " & _
+                             Format(sumKb, "#,##0") & " Ko)"
+    End If
+End Function
+
+'=============================================================================
+' Section 3 : Rubans exportes manuellement (.exportedUI)
+' v3.4 (F0-04) : ranges depuis le 25/10 dans <outil>\Code\Interface\Rubans.
+' Ordre de recherche : Code\Interface\Rubans, Code\ (depot a plat), Bureau
+' (ancien emplacement) ; premier dossier qui contient au moins un
+' .exportedUI. Avant : le Bureau seul (dossier vide dans la sauvegarde de
+' novembre).
+'=============================================================================
+Private Function BackupRibbonExported(ByVal sessionDir As String, _
+                                      ByRef totalFiles As Long, ByRef totalKb As Double, _
+                                      ByVal fso As Object) As String
+    Dim subDir As String
+    subDir = sessionDir & "\Ribbon_Exported"
+    If Not EnsureFolder(subDir) Then
+        BackupRibbonExported = "[Ribbon_Exported] ECHEC creation dossier"
+        Exit Function
+    End If
+
+    Dim candidates(1 To 3) As String, k As Long
+    Dim srcDir As String
+    candidates(1) = modConfig.VBADir() & "\" & RIBBON_EXPORT_SUBDIR
+    candidates(2) = modConfig.VBADir()
+    candidates(3) = modConfig.DesktopPath()
+    srcDir = ""
+    For k = 1 To 3
+        If HasFileWithExtension(fso, candidates(k), "exportedui") Then
+            srcDir = candidates(k)
+            Exit For
+        End If
+    Next k
+    If Len(srcDir) = 0 Then
+        BackupRibbonExported = "[Ribbon_Exported] aucun .exportedUI (Code\" & RIBBON_EXPORT_SUBDIR & ", Code, Bureau)"
+        modDebugLog.DError MOD_NAME, "Section Ribbon_Exported vide : aucun .exportedUI dans " & candidates(1) & _
+            ", " & candidates(2) & " ni sur le Bureau"
+        Exit Function
+    End If
+
+    Dim count As Long
+    Dim sumKb As Double
+    Dim folderObj As Object
+    Set folderObj = fso.GetFolder(srcDir)
+
+    Dim f As Object
+    Dim destPath As String
+
+    On Error Resume Next
+    For Each f In folderObj.files
+        If LCase(fso.GetExtensionName(f.name)) = "exportedui" Then
+            destPath = subDir & "\" & f.name
+            fso.CopyFile f.path, destPath, True
+            If Err.Number = 0 Then
+                count = count + 1
+                sumKb = sumKb + (f.size / 1024)
+            Else
+                modDebugLog.DError MOD_NAME, "Ribbon_Exported err sur " & f.name & ": " & Err.Description
+                Err.Clear
+            End If
+        End If
+    Next f
+    On Error GoTo 0
+
+    totalFiles = totalFiles + count
+    totalKb = totalKb + sumKb
+
+    If count = 0 Then
+        BackupRibbonExported = "[Ribbon_Exported] aucun fichier copie depuis " & srcDir
+        modDebugLog.DError MOD_NAME, "Section Ribbon_Exported vide : copie impossible depuis " & srcDir
+    Else
+        BackupRibbonExported = "[Ribbon_Exported] OK (" & count & " fichier(s), " & _
+                               Format(sumKb, "#,##0") & " Ko, depuis " & srcDir & ")"
+    End If
+End Function
+
+' v3.4 : le dossier contient-il au moins un fichier de cette extension ?
+Private Function HasFileWithExtension(ByVal fso As Object, ByVal folderPath As String, _
+                                      ByVal ext As String) As Boolean
+    On Error Resume Next
+    HasFileWithExtension = False
+    If Len(folderPath) = 0 Then Exit Function
+    If Not fso.FolderExists(folderPath) Then Exit Function
+    Dim f As Object
+    For Each f In fso.GetFolder(folderPath).files
+        If LCase$(fso.GetExtensionName(f.name)) = ext Then
+            HasFileWithExtension = True
+            Exit Function
+        End If
+    Next f
+End Function
+
+'=============================================================================
+' Section 4 : Classeurs Excel (Suivi de temps, Suivi des mails et, v3.4,
+' Suivi des Campagnes)
+' v3.4 (F0-04) : un classeur present mais non copie est nomme dans le
+' recapitulatif ("copie ratee", erreur au journal) ; un classeur absent est
+' signale ("manquant"). Ni l'un ni l'autre ne fait echouer la sauvegarde
+' (comportement inchange : un classeur verrouille ne doit pas relancer la
+' sauvegarde complete a chaque demarrage).
+'=============================================================================
+Private Function BackupExcelRefs(ByVal sessionDir As String, _
+                                 ByRef totalFiles As Long, ByRef totalKb As Double, _
+                                 ByVal fso As Object) As String
+    Dim subDir As String
+    subDir = sessionDir & "\Excel"
+    If Not EnsureFolder(subDir) Then
+        BackupExcelRefs = "[Excel] ECHEC creation dossier"
+        Exit Function
+    End If
+
+    Dim count As Long
+    Dim sumKb As Double
+    Dim missing As String, failed As String
+
+    ' Suivi de temps.xlsm
+    sumKb = sumKb + CopyOneExcel(modConfig.TimeTrackingPath(), subDir, fso, count, missing, failed)
+    ' Suivi des mails.xlsm
+    sumKb = sumKb + CopyOneExcel(modConfig.MailTrackingPath(), subDir, fso, count, missing, failed)
+    ' v3.4 (F0-04) : Suivi des Campagnes.xlsm
+    sumKb = sumKb + CopyOneExcel(modConfig.CampaignWorkbookPath(), subDir, fso, count, missing, failed)
+
+    totalFiles = totalFiles + count
+    totalKb = totalKb + sumKb
+
+    Dim res As String
+    res = "[Excel] OK (" & count & " fichier(s), " & Format(sumKb, "#,##0") & " Ko)"
+    If Len(failed) > 0 Then res = res & " - copie ratee: " & failed     ' sans le mot qui fait echouer
+    If Len(missing) > 0 Then res = res & " - manquant: " & missing
+    If count = 0 Then
+        modDebugLog.DError MOD_NAME, "Section Excel vide : aucun classeur copie"
+    End If
+    BackupExcelRefs = res
+End Function
+
+' Helper pour Section 4. v3.4 : failed recoit les classeurs presents mais
+' non copies (fichier verrouille...).
+Private Function CopyOneExcel(ByVal srcPath As String, ByVal subDir As String, _
+                              ByVal fso As Object, _
+                              ByRef count As Long, ByRef missing As String, _
+                              ByRef failed As String) As Double
+    CopyOneExcel = 0
+    If Not fso.fileExists(srcPath) Then
+        If Len(missing) > 0 Then missing = missing & ", "
+        missing = missing & fso.GetFileName(srcPath)
+        modDebugLog.DDebug MOD_NAME, "Excel introuvable: " & srcPath
+        Exit Function
+    End If
+
+    Dim destPath As String
+    destPath = subDir & "\" & fso.GetFileName(srcPath)
+
+    On Error Resume Next
+    fso.CopyFile srcPath, destPath, True
+    If Err.Number <> 0 Then
+        modDebugLog.DError MOD_NAME, "Excel copie err sur " & srcPath & ": " & Err.Description
+        Err.Clear
+        On Error GoTo 0
+        If Len(failed) > 0 Then failed = failed & ", "
+        failed = failed & fso.GetFileName(srcPath)
+        Exit Function
+    End If
+    On Error GoTo 0
+
+    count = count + 1
+    CopyOneExcel = fso.GetFile(destPath).size / 1024
+End Function
+
+'=============================================================================
+' Section 5 : Settings registry (HKCU\Software\VB and VBA Program Settings\)
+' On exporte les branches connues du stack au format .reg lisible.
+' Branches couvertes : les 7 de REG_APPS, sections listees par
+' KnownSections (v3.4 : toutes les sections ecrites par le code au 16/11).
+' Nom de fichier : VBSettings.reg (sans date - pas de renommage par horodatage,
+' on s'appuie sur le dossier mensuel parent pour le contexte temporel).
+'=============================================================================
+Private Function BackupRegistrySettings(ByVal sessionDir As String, _
+                                        ByRef totalFiles As Long, ByRef totalKb As Double, _
+                                        ByVal fso As Object) As String
+    ' Pack v3 (C14) : export en VBA pur via GetAllSettings (plus de
+    ' "cmd /c reg export" - un shell lance depuis Outlook est un motif
+    ' surveille par l'EDR, et reg.exe ne ramenait que 3 branches sur 7).
+    ' Le fichier produit reste un .reg standard (Unicode, en-tete 5.00),
+    ' relisible par regedit ; les sections connues de chaque branche sont
+    ' listees dans REG_SECTIONS_* ci-dessous et completees a la volee.
+    Dim subDir As String
+    subDir = sessionDir & "\Registry"
+    If Not EnsureFolder(subDir) Then
+        BackupRegistrySettings = "[Registry] ECHEC creation dossier"
+        Exit Function
+    End If
+
+    Dim destPath As String
+    destPath = subDir & "\VBSettings.reg"
+
+    On Error GoTo ErrH
+
+    Dim ts As Object
+    Set ts = fso.CreateTextFile(destPath, True, True)  ' overwrite, unicode
+    ts.WriteLine "Windows Registry Editor Version 5.00"
+    ts.WriteLine ""
+    ts.WriteLine "; Backup des settings VBA - " & Format(Now, "YYYY-MM-DD HH:MM:SS")
+    ts.WriteLine "; Source: HKCU\Software\VB and VBA Program Settings\"
+    ts.WriteLine ""
+
+    Dim apps() As String, a As Long, appName As String
+    Dim sections() As String, s As Long, sectionName As String
+    Dim baseKey As String, nbKeys As Long
+    apps = Split(REG_APPS, "|")
+    For a = LBound(apps) To UBound(apps)
+        appName = Trim$(apps(a))
+        If Len(appName) = 0 Then GoTo NextApp
+        baseKey = "HKEY_CURRENT_USER\Software\VB and VBA Program Settings\" & appName
+        ts.WriteLine "; --- " & appName & " ---"
+        sections = Split(KnownSections(appName), "|")
+        For s = LBound(sections) To UBound(sections)
+            sectionName = Trim$(sections(s))
+            If Len(sectionName) > 0 Then
+                nbKeys = nbKeys + WriteRegSection(ts, baseKey, appName, sectionName)
+            End If
+        Next s
+        ts.WriteLine ""
+NextApp:
+    Next a
+
+    ts.Close
+
+    Dim szKb As Double
+    szKb = fso.GetFile(destPath).size / 1024
+    totalFiles = totalFiles + 1
+    totalKb = totalKb + szKb
+
+    BackupRegistrySettings = "[Registry] OK (1 fichier, " & nbKeys & " valeur(s), " & Format(szKb, "#,##0") & " Ko)"
+    If nbKeys = 0 Then
+        modDebugLog.DError MOD_NAME, "Section Registry vide : aucune valeur de registre exportee"   ' v3.4 (F0-04)
+    End If
+    Exit Function
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "Registry err " & Err.Number & " - " & Err.Description
+    BackupRegistrySettings = "[Registry] ECHEC: " & Err.Description
+End Function
+
+' Sections connues par branche (SaveSetting app/section utilises par le code).
+' v3.4 (F0-04) : liste completee d'apres tout le code au 16/11 :
+'   ClassicOutlookToolkit\Paths   dossier de l'outil (modConfig v3.17)
+'   ClassicOutlookToolkit\Options question d'etiquetage (modProjectTag)
+'   Toolkit\QuickStart            marqueur du guide (modQuickStart)
+'   Toolkit\ContactEnrich         reprise (modContactEnrich)
+'   Toolkit\CmdChannel            canal de commandes (ThisOutlookSession, F1-08)
+'   MailResponseTracker\Relink / \RepairFail (modMailResponseTracker)
+' Une section absente du registre est simplement ignoree. A COMPLETER a
+' chaque nouveau SaveSetting.
+Private Function KnownSections(ByVal appName As String) As String
+    Select Case appName
+        Case "QuickMove":             KnownSections = "Reindex|Flags"
+        Case "Outlook_Calendrier":    KnownSections = "Position"
+        Case "BackupAuto":            KnownSections = "Schedule"
+        Case "Toolkit":               KnownSections = "Session|InboxAlert|QuickStart|ContactEnrich|CmdChannel"
+        Case "FolderScan":            KnownSections = "AutoArchive"
+        Case "MailResponseTracker":   KnownSections = "Rappel|Relink|RepairFail"
+        Case "ClassicOutlookToolkit": KnownSections = "Recents|Paths|Options"
+        Case Else:                    KnownSections = ""
+    End Select
+End Function
+
+' Ecrit une section (cle registre) au format .reg : valeurs chaine
+' echappees. Renvoie le nombre de valeurs ecrites (0 si section absente).
+Private Function WriteRegSection(ByVal ts As Object, ByVal baseKey As String, _
+                                 ByVal appName As String, ByVal sectionName As String) As Long
+    On Error Resume Next
+    WriteRegSection = 0
+    Dim vals As Variant
+    Err.Clear
+    vals = GetAllSettings(appName, sectionName)
+    If Err.Number <> 0 Then Err.Clear: Exit Function
+    If IsEmpty(vals) Then Exit Function
+    If Not IsArray(vals) Then Exit Function
+    Dim i As Long, k As String, v As String
+    ts.WriteLine "[" & baseKey & "\" & sectionName & "]"
+    For i = LBound(vals, 1) To UBound(vals, 1)
+        k = CStr(vals(i, 0))
+        v = CStr(vals(i, 1))
+        v = Replace(v, "\", "\\")
+        v = Replace(v, Chr(34), "\" & Chr(34))
+        ts.WriteLine Chr(34) & k & Chr(34) & "=" & Chr(34) & v & Chr(34)
+        WriteRegSection = WriteRegSection + 1
+    Next i
+    ts.WriteLine ""
+End Function
+
+'=============================================================================
+' Section 6 : Caches QuickMove (txt) - utiles pour reindex post-restore
+'=============================================================================
+Private Function BackupQuickMoveCache(ByVal sessionDir As String, _
+                                      ByRef totalFiles As Long, ByRef totalKb As Double, _
+                                      ByVal fso As Object) As String
+    Dim subDir As String
+    subDir = sessionDir & "\QuickMove"
+    If Not EnsureFolder(subDir) Then
+        BackupQuickMoveCache = "[QuickMove] ECHEC creation dossier"
+        Exit Function
+    End If
+
+    Dim count As Long
+    Dim sumKb As Double
+    Dim files As Variant
+    files = Array("QuickMoveCache.txt", "QuickMoveRecents.txt")
+
+    Dim baseDir As String
+    baseDir = modConfig.AppDataOutlookPath()
+
+    Dim fname As Variant
+    For Each fname In files
+        Dim srcPath As String
+        srcPath = baseDir & "\" & CStr(fname)
+        If fso.fileExists(srcPath) Then
+            Dim destPath As String
+            destPath = subDir & "\" & fso.GetFileName(srcPath)
+
+            On Error Resume Next
+            fso.CopyFile srcPath, destPath, True
+            If Err.Number = 0 Then
+                count = count + 1
+                sumKb = sumKb + (fso.GetFile(destPath).size / 1024)
+            Else
+                modDebugLog.DError MOD_NAME, "QuickMove copie err sur " & srcPath & ": " & Err.Description
+                Err.Clear
+            End If
+            On Error GoTo 0
+        End If
+    Next fname
+
+    totalFiles = totalFiles + count
+    totalKb = totalKb + sumKb
+
+    BackupQuickMoveCache = "[QuickMove] OK (" & count & " fichier(s), " & _
+                           Format(sumKb, "#,##0") & " Ko)"
+    If count = 0 Then
+        modDebugLog.DError MOD_NAME, "Section QuickMove vide : aucun cache dans " & baseDir   ' v3.4 (F0-04)
+    End If
+End Function
+
+'=============================================================================
+' Retention : conserve modConfig.BackupRetentionMonths() dossiers les plus recents dans Auto\,
+' supprime les autres. Format des noms : YYYY-MM (7 chars, triable).
+'=============================================================================
+Private Sub PurgeOldBackups(ByVal fso As Object)
+    On Error GoTo ErrH
+
+    Dim root As String
+    root = GetBackupRoot()
+    If Not fso.FolderExists(root) Then Exit Sub
+
+    Dim folderObj As Object
+    Set folderObj = fso.GetFolder(root)
+
+    ' Collecte des noms YYYY-MM (triable lexicographiquement)
+    Dim names() As String
+    Dim n As Long
+    n = -1
+    Dim sub_ As Object
+    For Each sub_ In folderObj.SubFolders
+        ' Filtre strict sur le format YYYY-MM
+        If LooksLikeMonthFolder(sub_.name) Then
+            n = n + 1
+            ReDim Preserve names(n)
+            names(n) = sub_.name
+        End If
+    Next sub_
+
+    If n < 0 Then Exit Sub
+
+    ' Tri decroissant (les plus recents en premier)
+    SortDescString names
+
+    ' Suppression a partir de l'index modConfig.BackupRetentionMonths()
+    If (n + 1) <= modConfig.BackupRetentionMonths() Then Exit Sub
+
+    Dim purged As Long
+    Dim i As Long
+    For i = modConfig.BackupRetentionMonths() To n
+        Dim toDel As String
+        toDel = root & "\" & names(i)
+        On Error Resume Next
+        fso.DeleteFolder toDel, True
+        If Err.Number = 0 Then
+            purged = purged + 1
+            modDebugLog.DInfo MOD_NAME, "Purge: " & names(i)
+        Else
+            modDebugLog.DError MOD_NAME, "Purge echec " & names(i) & ": " & Err.Description
+            Err.Clear
+        End If
+        On Error GoTo ErrH
+    Next i
+
+    If purged > 0 Then
+        modDebugLog.DInfo MOD_NAME, "Retention: " & purged & " dossier(s) supprime(s), " & _
+            "modConfig.BackupRetentionMonths()=" & modConfig.BackupRetentionMonths()
+    End If
+    Exit Sub
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "PurgeOldBackups err " & Err.Number & " - " & Err.Description
+End Sub
+
+' Verifie que le nom matche YYYY-MM (eg "2026-04")
+Private Function LooksLikeMonthFolder(ByVal name As String) As Boolean
+    LooksLikeMonthFolder = False
+    If Len(name) <> 7 Then Exit Function
+    If mid(name, 5, 1) <> "-" Then Exit Function
+    If Not IsNumeric(Left(name, 4)) Then Exit Function
+    If Not IsNumeric(Right(name, 2)) Then Exit Function
+    LooksLikeMonthFolder = True
+End Function
+
+' Tri decroissant simple (insertion sort, suffisant pour <100 elements)
+Private Sub SortDescString(ByRef arr() As String)
+    Dim i As Long, j As Long
+    Dim tmp As String
+    For i = 1 To UBound(arr)
+        tmp = arr(i)
+        j = i - 1
+        Do While j >= 0
+            If arr(j) < tmp Then
+                arr(j + 1) = arr(j)
+                j = j - 1
+            Else
+                Exit Do
+            End If
+        Loop
+        arr(j + 1) = tmp
+    Next i
+End Sub
+
+'=============================================================================
+' Helpers chemins / dossiers
+'=============================================================================
+Private Function GetBackupRoot() As String
+    GetBackupRoot = modConfig.MacroVBADir() & "\" & BACKUP_ROOT_SUBDIR
+End Function
+
+Private Function EnsureFolder(ByVal path As String) As Boolean
+    EnsureFolder = False
+    If Len(path) = 0 Then Exit Function
+
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    On Error Resume Next
+
+    If fso.FolderExists(path) Then
+        EnsureFolder = True
+        Exit Function
+    End If
+
+    Dim parts() As String
+    parts = Split(path, "\")
+
+    Dim acc As String
+    Dim i As Long
+    acc = parts(0)
+    For i = 1 To UBound(parts)
+        If Len(parts(i)) > 0 Then
+            acc = acc & "\" & parts(i)
+            If Not fso.FolderExists(acc) Then
+                fso.CreateFolder acc
+                If Err.Number <> 0 Then
+                    Err.Clear
+                    On Error GoTo 0
+                    Exit Function
+                End If
+            End If
+        End If
+    Next i
+
+    EnsureFolder = fso.FolderExists(path)
+    On Error GoTo 0
+End Function
+

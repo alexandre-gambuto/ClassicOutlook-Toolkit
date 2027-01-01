@@ -1,0 +1,3351 @@
+Option Explicit
+
+'=============================================================================
+' modContactHarvest v1.2  (2026-12-02)
+' v1.2 (2026-12-02) : cinq ameliorations du parcours.
+'   - ANALYSES CUMULEES : la liste du classeur n'est plus remplacee. Une
+'     ligne pas encore traitee est gardee, meme si la nouvelle analyse ne
+'     revoit pas la personne (autre boite, periode plus courte) ; seules
+'     partent les lignes reglees (fiche creee, adresse ajoutee), celles
+'     dont l'adresse a recu une fiche ou a ete ecartee entre-temps, et les
+'     lignes "Jamais". Personne deja dans la liste ET revue : mails
+'     cumules (ceux plus recents que la ligne s'ajoutent a son compte),
+'     dernier mail le plus recent, corrections du classeur gardees ; un
+'     nom seulement devine d'apres l'adresse, ou une societe tiree du nom
+'     de domaine, cedent la place a ce que l'analyse trouve de mieux.
+'     Choix : garde s'il differe de la proposition d'alors (c'est le
+'     tien) ; sinon la ligne suit la proposition du jour (une personne en
+'     copie a qui tu as ecrit depuis passe a "Oui").
+'   - AJOUTER A LA FICHE EXISTANTE : une personne dont le nom porte deja
+'     une fiche (autre adresse) recoit l'identifiant de cette fiche
+'     (colonnes masquees _FicheID / _FicheStoreID) ; quatrieme choix
+'     "Ajouter" : le classeur met l'adresse en e-mail 2 ou 3 de la fiche.
+'     Jamais propose d'office (une fiche existante n'est modifiee que sur
+'     ton choix).
+'   - DEPUIS LA DERNIERE ANALYSE : la deuxieme question propose "D" en
+'     plus d'un nombre de mois. Date de la derniere analyse reussie gardee
+'     PAR BOITE (registre) ; lecture reprise un jour avant
+'     (SINCE_MARGIN_DAYS) ; boite jamais analysee : nombre de mois
+'     memorise. Une analyse arretee au delai maximum, ou dont le classeur
+'     n'a pas pu etre ecrit, ne compte pas.
+'   - JAMAIS POUR UN DOMAINE : une ligne "@domaine.fr" (ou "*@domaine.fr")
+'     de la feuille Ignores ecarte toutes les adresses du domaine et de
+'     ses sous-domaines (bouton "Jamais (domaine)" du classeur).
+'   - NOUVELLE ANALYSE DEPUIS EXCEL : ContactHarvestRemote, appelee par le
+'     canal de commandes (ThisOutlookSession v10.21, commande
+'     CONTACT_SCAN) -> accuse de reception ecrit dans le registre (le
+'     classeur le lit sans appeler Outlook, qui peut etre en train de
+'     poser une question), puis ContactHarvestRefresh lancee en differe
+'     (modDefer v1.19, cle "ContactScan") : ACTUALISATION sans question,
+'     sur les boites de la derniere analyse et depuis la derniere analyse.
+'     Rien de memorise (premiere fois) : les questions habituelles.
+'   - divers : signature non relue pour une ligne dont le classeur porte
+'     deja fonction ou telephone ; ligne reglee PENDANT l'analyse plus
+'     reecrite ; toast final "N nouveaux, M deja dans la liste" ;
+'     reglages recopies pour le classeur (journal des fiches, dossier des
+'     rapports) ; la liste en place n'est effacee qu'APRES une ecriture
+'     reussie (Excel occupe : elle reste intacte) ; en-tetes de la feuille
+'     modifies a la main : l'ancienne liste, illisible, est gardee dans
+'     une feuille a part.
+' v1.1 (2026-12-02) : relecture avant mise en production.
+'   - classeur sans son code (modContactBook pas encore colle) : refuse
+'     AVANT toute ouverture par Excel (WorkbookHasCode) - un classeur a
+'     ruban sans code affiche a l'ouverture un message qu'un Excel pilote
+'     en arriere-plan ne montre pas : Outlook serait reste en attente ;
+'   - listes de destinataires longues (la table d'Outlook les coupe vers
+'     255 caracteres) : tes envois sont relus en entier, le dernier nom
+'     (coupe) d'un mail recu n'est plus pris pour une personne ;
+'   - destinataire affiche par un seul mot (prenom, liste de diffusion) ou
+'     reste introuvable : memorise, un seul mail ouvert par nom (avant :
+'     un mail ouvert a chaque mention) ;
+'   - racine des boites plus comptee comme dossier de mails ; dossier de
+'     destination de repli = Contacts de la MEME boite, sinon de la boite
+'     principale (avant : premier dossier de contacts trouve, toutes
+'     boites confondues) ;
+'   - initiale ("J. DUPONT") plus prise pour le nom de famille ; remarque
+'     "nom devine" seulement si un nom a ete devine ; valeur d'erreur d'une
+'     colonne de table lue comme vide ; liste de repli (texte) complete
+'     meme si l'erreur survient avant le calcul des lignes ;
+'   - type d'adresse des fiches lu seulement si necessaire (lecture des
+'     contacts plus rapide).
+' v1.0 (2026-12-02) : creation.
+' Purpose (EN): "New contacts from e-mails". Scans the e-mails exchanged
+'   (sent and received) over the last N months in one, several or all
+'   mailboxes, keeps every external person found (sender, To / Cc / Bcc)
+'   who has NO card in any contact folder of any mailbox, and writes them to
+'   the workbook "Nouveaux contacts.xlsm": one row per person, the e-mail
+'   where the person was found, a Create column (Oui / Non / Jamais) and a
+'   destination contact folder. Cards are created from the workbook's own
+'   ribbon (workbook module modContactBook). No UserForm.
+'   v1.2: scans are cumulative (rows not handled yet stay in the list), a
+'   fourth choice adds the address to an existing same-name card, the
+'   period can be "since the last scan", a whole domain can be ignored and
+'   the scan can be started from the workbook's ribbon.
+'
+' "Contacts a creer depuis les mails". Ruban : Contacts > Avance
+' (Sub ContactHarvestScan).
+'
+' PARCOURS
+'   1. Classeur : <outil>\Classeurs\Nouveaux contacts.xlsm doit exister
+'      (livre avec le toolkit ; ContactHarvestWorkbookPath pour un autre
+'      emplacement). Absent = message, rien n'est lu. Il est lu une
+'      premiere fois avant l'analyse : adresses "Jamais" et feuille
+'      "Ignores" ecartees d'emblee.
+'   2. Boites : 0 = toutes, ou numeros separes par des virgules ("1,3").
+'   3. Periode : "D" = depuis la derniere analyse reussie de chaque boite
+'      choisie (un jour de recouvrement), ou un nombre de mois (1 a 120) a
+'      partir d'aujourd'hui. Reponses et dates de derniere analyse
+'      memorisees (HKCU Toolkit\ContactHarvest).
+'   4. Fiches existantes : TOUS les dossiers de contacts de TOUTES les
+'      boites (ContactSkipFolders exclus) -> adresses (e-mail 1 a 3) et
+'      noms (cle triee : ordre, accents, casse, civilites ignores). La
+'      meme passe releve les dossiers de destination possibles et les
+'      dossiers de mails des boites choisies (Elements supprimes, Courrier
+'      indesirable, Brouillons, Boite d'envoi, Problemes de synchronisation,
+'      RSS et dossiers masques exclus).
+'   5. Mails : chaque dossier lu en mode LISTE (Table Outlook, filtre sur la
+'      date : aucun mail ouvert) -> expediteur, A / Cc (et Cci de tes
+'      envois). Mails ordinaires et invitations a une reunion ; accuses,
+'      reponses automatiques et rapports ignores. Liste de destinataires
+'      de LONG_LIST caracteres ou plus (coupee par la table) : envoi relu
+'      en entier a l'etape 6 ; mail recu : dernier nom (coupe) ignore.
+'   6. Destinataire sans adresse visible (nom seul) : rattache a l'adresse
+'      deja vue sous ce nom ; nom d'une fiche existante = ignore ; sinon le
+'      mail est ouvert UNE fois pour lire ses destinataires (tes envois
+'      d'abord, ContactHarvestMaxOpen mails au plus). Chaque nom lu (ou
+'      reste introuvable) est memorise : un seul mail ouvert par nom.
+'   0. Garde-fou : le classeur doit contenir son code (WorkbookHasCode).
+'   7. Ecartes : tes adresses, envois automatiques (no-reply,
+'      notification... : ContactHarvestSkipAddresses), domaines internes
+'      (InternalDomains ; ContactHarvestInternal=1 pour garder les
+'      collegues), adresses deja dans une fiche, adresses "Jamais" et
+'      domaines ignores ("@domaine" dans la feuille Ignores).
+'   8. Signature (ContactHarvestSignatures=1) : dernier mail RECU de la
+'      personne, lu par modContactFromMail.SenderSignatureCard -> fonction,
+'      societe, telephones (meme moteur que "Creer un contact depuis la
+'      signature") ; retenue seulement si elle porte le nom de la personne.
+'      Nom devine d'apres l'adresse : remplace par celui de la signature
+'      quand l'adresse le contient. Personnes a qui tu as ecrit d'abord,
+'      puis par nombre de mails ; ContactHarvestMaxSignatures au plus.
+'   9. Classeur : feuille "Contacts" reecrite AVEC les lignes deja
+'      presentes et pas encore traitees (analyses cumulees, cf. v1.2 ; une
+'      ligne par adresse, ContactHarvestMaxRows au plus) ; lignes "Jamais"
+'      deplacees dans "Ignores" ; feuille masquee "_Listes" (dossiers de
+'      contacts de toutes les boites, choix Oui / Non / Ajouter / Jamais,
+'      reglages pour le classeur). Classeur enregistre puis affiche. Excel
+'      indisponible : liste ecrite en texte dans Sorties (rien n'est
+'      perdu).
+'
+' REGLES
+'   - Creer = "Oui" d'office si tu as ECRIT a la personne (A / Cc / Cci
+'     d'un envoi) et qu'aucune fiche ne porte son nom ; "Non" sinon (recu
+'     seulement, en copie, homonyme d'une fiche, adresse generique).
+'     "Ajouter" n'est jamais propose d'office.
+'   - Dossier de destination : ContactHarvestDefaultFolder (morceau du
+'     libelle, ex. "Contacts > Pro") s'il correspond a un dossier, sinon le
+'     dossier Contacts de la boite ou la personne a ete vue en dernier.
+'   - Nom : nom affiche le plus complet (celui que la personne se donne
+'     comme expediteur d'abord), decoupe "Prenom NOM" comme "Creer un
+'     contact depuis la signature" ; sans nom : devine d'apres l'adresse
+'     (prenom.nom@...), remarque dans la ligne.
+'   - Societe : signature, sinon nom du domaine (hors messageries grand
+'     public).
+'   - Delai maximum ContactHarvestMaxMinutes : au-dela, l'analyse s'arrete
+'     et ecrit ce qu'elle a trouve (signale dans le toast final).
+'   - Pendant l'analyse, les traitements lourds differes sont reportes
+'     (modDefer.BeginHeavy / EndHeavy) ; une seule analyse a la fois.
+'   - Journal : compteurs seulement (aucune adresse, aucun nom).
+'
+' CONTRAT DE DONNEES avec le classeur (jamais traduit, accents via A()) :
+'   feuille "Contacts", en-tetes ligne 1 : Creer, Prenom, Nom, E-mail,
+'   Societe, Fonction, Telephone, Mobile, Dossier de destination, Echanges,
+'   Mails, Dernier mail, Objet du dernier mail, Dossier du mail, Remarque,
+'   Statut, _EntryID, _StoreID, _FicheID, _FicheStoreID (les quatre
+'   derniers masques). Creer : Oui / Non / Ajouter / Jamais. Statut (ecrit
+'   par le classeur) : "Cree le ..." / "Ajoute a la fiche ..." / "Deja dans
+'   Outlook : ..." (ces trois-la : ligne REGLEE, retiree a l'analyse
+'   suivante) / "Erreur : ..." / "Doublon ...". Colonnes relues PAR NOM.
+'   feuille "Ignores" : E-mail (une adresse, ou "@domaine" pour tout un
+'   domaine), Nom, Ignoree le.
+'   feuille "_Listes" (masquee) : A Dossier, B StoreID, C EntryID (ligne 2
+'   et suivantes) ; E2:E5 Oui / Non / Ajouter / Jamais ; G / H, lignes 1 a
+'   4 : Categorie, Derniere analyse, Journal (1 / 0), Dossier des rapports.
+'   Noms ListeDossiers et ListeChoix (listes deroulantes), DerniereAnalyse
+'   (cellule de la feuille Aide, facultative).
+'
+' SUBS PUBLIQUES : ContactHarvestScan (ruban Contacts > Avance : deux
+'   questions) ; ContactHarvestRefresh (actualisation sans question : memes
+'   boites, depuis la derniere analyse ; cible du differe "ContactScan") ;
+'   ContactHarvestRemote (canal de commandes, bouton "Nouvelle analyse" du
+'   classeur ; contexte evenement : accuse de reception dans le registre et
+'   differe, rien d'autre).
+'
+' Dependances : modConfig (Cfg/CfgL/CfgB, T, A, WorkbooksDir, MacroVBADir),
+'   modDebugLog, modUi (AskText, Inform, Fail, Toast), modCommon (TickMs,
+'   ElapsedMs, FormatDaslDate), modSmtp (IsMyAddress, IsInternalSmtp,
+'   RecipientSmtp, MessageClassKind), modContactCommon (OwnIdentity,
+'   NameKeySorted, MailIn, NormKey, StripAccents, CollapseSpaces,
+'   IsSkippedFolder, IsHiddenFolder, ContactSkipDefault, SafeStr, AnsiOnly,
+'   WriteUtf8), modExcelBridge, modDefer (BeginHeavy / EndHeavy ; v1.19+
+'   pour la cle "ContactScan" de la commande distante),
+'   modStoreContext (CurrentStore), modContactFromMail v1.9+
+'   (SenderSignatureCard).
+' Cles config.ini (toutes optionnelles) :
+'   ContactHarvestMonths=6               profondeur proposee (mois)
+'   ContactHarvestWorkbookFilename=Nouveaux contacts.xlsm   (dans Classeurs)
+'   ContactHarvestWorkbookPath=          chemin complet du classeur (prioritaire)
+'   ContactHarvestInternal=0             1 = garder les collegues (domaines internes)
+'   ContactHarvestSignatures=1           lire la signature (fonction, societe, tel.)
+'   ContactHarvestMaxSignatures=300      signatures lues au plus
+'   ContactHarvestMaxOpen=1500           mails ouverts au plus (destinataires sans adresse)
+'   ContactHarvestMaxMinutes=20          delai maximum (0 = sans limite)
+'   ContactHarvestProgressSec=30         toast d'avancement (0 = aucun)
+'   ContactHarvestMaxRows=3000           lignes ecrites au plus
+'   ContactHarvestSkipAddresses=         morceaux d'adresse ignores (a|b ; vide = liste du code)
+'   ContactHarvestDefaultFolder=         dossier de destination par defaut (morceau du libelle)
+'   ContactHarvestCategory=              categorie posee sur les fiches creees
+'   ContactHarvestJournal=1              ligne de journal sur la fiche a chaque adresse ajoutee
+'   ContactSkipFolders (partagee) : dossiers de contacts exclus.
+'=============================================================================
+
+Private Const MOD_NAME As String = "ContHarv"
+Private Const MOD_VERSION As String = "v1.2 - 2026-12-02"
+
+' Memorisation des choix (HKCU, application "Toolkit" : sauvegardee par
+' modBackupAuto).
+Private Const REG_APP As String = "Toolkit"
+Private Const REG_SECTION As String = "ContactHarvest"
+
+' Proprietes MAPI lues en mode liste (fonctionnelles, hors T()).
+Private Const PR_SENT_REP_NAME As String = "http://schemas.microsoft.com/mapi/proptag/0x0042001F"
+Private Const PR_SENT_REP_SMTP As String = "http://schemas.microsoft.com/mapi/proptag/0x5D02001F"
+Private Const PR_SENT_REP_EMAIL As String = "http://schemas.microsoft.com/mapi/proptag/0x0065001F"
+Private Const PR_SENDER_SMTP As String = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
+Private Const PR_DISPLAY_TO As String = "http://schemas.microsoft.com/mapi/proptag/0x0E04001F"
+Private Const PR_DISPLAY_CC As String = "http://schemas.microsoft.com/mapi/proptag/0x0E03001F"
+Private Const PR_DISPLAY_BCC As String = "http://schemas.microsoft.com/mapi/proptag/0x0E02001F"
+
+' Ordre des colonnes de la table (Row.GetValues).
+Private Const COL_ENTRYID As Long = 0
+Private Const COL_CLASS As Long = 1
+Private Const COL_DATE As Long = 2
+Private Const COL_SUBJECT As Long = 3
+Private Const COL_REPNAME As Long = 4
+Private Const COL_REPSMTP As Long = 5
+Private Const COL_REPEMAIL As Long = 6
+Private Const COL_SNDSMTP As Long = 7
+Private Const COL_SNDNAME As Long = 8
+Private Const COL_TO As Long = 9
+Private Const COL_CC As Long = 10
+Private Const COL_BCC As Long = 11
+
+Private Const OL_MAIL_ITEM As Long = 0           ' olMailItem (DefaultItemType)
+Private Const OL_CONTACT_ITEM As Long = 2        ' olContactItem
+Private Const OL_FOLDER_CONTACTS As Long = 10    ' olFolderContacts
+Private Const STORE_PUBLIC As Long = 2           ' olExchangePublicFolder
+Private Const RCP_BCC As Long = 3                ' olBCC
+
+' Nature de l'echange (bits).
+Private Const FLAG_FROM As Long = 1              ' la personne t'a ecrit
+Private Const FLAG_TO As Long = 2                ' tu lui as ecrit (A / Cc / Cci d'un envoi)
+Private Const FLAG_COPY As Long = 4              ' co-destinataire d'un mail recu
+
+' Motifs d'exclusion d'une adresse (cache mDrop).
+Private Const DROP_OWN As Long = 1
+Private Const DROP_AUTO As Long = 2
+Private Const DROP_INTERNAL As Long = 3
+Private Const DROP_IGNORED As Long = 4
+Private Const DROP_EXISTING As Long = 5
+
+' Classeur : contrat de donnees (accents decodes par A(), jamais traduits).
+Private Const DEFAULT_WB_NAME As String = "Nouveaux contacts.xlsm"
+Private Const SH_MAIN As String = "Contacts"
+Private Const SH_LISTS As String = "_Listes"
+Private Const NAME_FOLDERS As String = "ListeDossiers"
+Private Const NAME_CHOICES As String = "ListeChoix"
+Private Const NAME_LASTSCAN As String = "DerniereAnalyse"
+Private Const CHOICE_YES As String = "Oui"
+Private Const CHOICE_NO As String = "Non"
+Private Const CHOICE_ADD As String = "Ajouter"
+Private Const CHOICE_NEVER As String = "Jamais"
+Private Const NCOLS As Long = 20
+Private Const C_CREATE As Long = 1
+Private Const C_FIRST As Long = 2
+Private Const C_LAST As Long = 3
+Private Const C_EMAIL As Long = 4
+Private Const C_COMPANY As Long = 5
+Private Const C_TITLE As Long = 6
+Private Const C_PHONE As Long = 7
+Private Const C_MOBILE As Long = 8
+Private Const C_FOLDER As Long = 9
+Private Const C_EXCHANGE As Long = 10
+Private Const C_COUNT As Long = 11
+Private Const C_LASTDATE As Long = 12
+Private Const C_SUBJECT As Long = 13
+Private Const C_MAILFOLDER As Long = 14
+Private Const C_REMARK As Long = 15
+Private Const C_STATUS As Long = 16
+Private Const C_EID As Long = 17
+Private Const C_SID As Long = 18
+Private Const C_CARDEID As Long = 19
+Private Const C_CARDSID As Long = 20
+Private Const HEADER_SCAN_COLS As Long = 40
+
+' Constantes Excel (liaison tardive).
+Private Const XL_VALIDATE_LIST As Long = 3
+Private Const XL_VALID_ALERT_STOP As Long = 1
+Private Const XL_BETWEEN As Long = 1
+Private Const XL_SHEET_HIDDEN As Long = 0
+Private Const COM_WRITE_TRIES As Long = 10
+
+' Liste de destinataires (A, Cc ou Cci) de cette longueur ou plus : la
+' table d'Outlook a pu la couper (255 caracteres selon la boite).
+Private Const LONG_LIST As Long = 250
+' Mail a relire en entier (tous ses destinataires), dans la file d'attente.
+Private Const IDENT_ALL As String = "*"
+' Garde-fou de profondeur de l'arborescence des dossiers.
+Private Const MAX_DEPTH As Long = 40
+' Taille maximale lue par WorkbookHasCode (au-dela : classeur accepte).
+Private Const MAX_CODE_SCAN As Long = 20000000
+' Periode "depuis la derniere analyse" : reponse a la question, et
+' recouvrement en jours entre deux analyses (mails arrives ou classes tard).
+Private Const PERIOD_SINCE As String = "D"
+Private Const SINCE_MARGIN_DAYS As Long = 1
+' Analyse demandee par le classeur (bouton "Nouvelle analyse", canal de
+' commandes) : cle du differe (modDefer) et valeur du registre qui porte
+' l'accuse de reception, "<horodatage de la commande>|<etat>".
+Private Const DEFER_KEY As String = "ContactScan"
+Private Const REG_REMOTE_ACK As String = "RemoteAck"
+
+' Morceaux d'adresse qui signent un envoi automatique (jamais retenus).
+Private Const DEFAULT_SKIP_ADDR As String = "noreply|no-reply|no_reply|donotreply|do-not-reply|do_not_reply|ne-pas-repondre|nepasrepondre|ne_pas_repondre|mailer-daemon|postmaster|bounce|notification|newsletter|unsubscribe|invitations@|calendar-server|daemon@|mailer@|automated|robot@|alerts@|alert@"
+' Messageries grand public : jamais une societe (nom principal du domaine).
+Private Const GENERIC_DOMAINS As String = "|gmail|googlemail|outlook|hotmail|live|msn|passport|yahoo|ymail|rocketmail|aol|orange|wanadoo|free|sfr|neuf|cegetel|club-internet|noos|numericable|bbox|laposte|icloud|me|mac|protonmail|proton|pm|tutanota|gmx|web|t-online|bluewin|libero|tiscali|alice|virgilio|yandex|mail|zoho|hey|fastmail|"
+' Parties locales d'une adresse de service (pas une personne).
+Private Const ROLE_WORDS As String = "|info|infos|information|contact|contacts|hello|bonjour|admin|administration|support|secretariat|secretariat-general|accueil|reception|sales|vente|ventes|commercial|commerciale|marketing|communication|rh|hr|recrutement|jobs|compta|comptabilite|facturation|factures|billing|invoice|invoices|team|equipe|office|direction|service|services|news|events|evenements|abonnement|inscription|inscriptions|webmaster|rgpd|dpo|privacy|legal|juridique|presse|press|media|partenariats|partners|bureau|courrier|mail|email|general|helpdesk|hotline|it|dsi|achats|purchasing|orders|commandes|devis|clients|client|customer|customers|"
+
+' Une personne trouvee dans les mails.
+Private Type TPerson
+    Addr As String          ' adresse SMTP, minuscules
+    Disp As String          ' meilleur nom affiche vu
+    DispScore As Long       ' qualite de Disp (0 = aucun nom)
+    First As String
+    Last As String
+    Company As String
+    Title As String
+    Phone As String
+    Mobile As String
+    Flags As Long           ' FLAG_FROM / FLAG_TO / FLAG_COPY
+    Count As Long           ' mails ou la personne figure
+    CountAfter As Long      ' dont : plus recents que sa ligne du classeur
+    OldDate As Date         ' "Dernier mail" de sa ligne du classeur (0 = adresse nouvelle)
+    LastEid As String       ' dernier mail compte (pas de double comptage)
+    LastDate As Date        ' mail le plus recent
+    SrcEid As String
+    SrcStore As Long
+    SrcStoreId As String    ' boite du mail d'une ligne reprise du classeur
+    SrcSubject As String
+    SrcFolder As String
+    SigEid As String        ' dernier mail RECU de la personne (signature)
+    SigStore As Long
+    SigDate As Date
+    NameGuessed As Boolean
+    IsRole As Boolean
+    Key As String           ' cle de nom (prenom + nom)
+    Remark As String
+    Choice As String
+    Folder As String
+    CardEid As String       ' fiche du meme nom (choix "Ajouter")
+    CardStore As String
+    Carried As Boolean      ' ligne du classeur que cette analyse n'a pas revue
+    Keep As Boolean         ' ligne ecrite dans le classeur
+End Type
+
+' Un mail a ouvrir pour lire ses destinataires (nom seul dans la liste).
+Private Type TQueued
+    Eid As String
+    StoreIdx As Long
+    Flag As Long
+    Dt As Date
+    Subj As String
+    Folder As String
+    Idents As String        ' "|K:cle|R:nom en minuscules|"
+End Type
+
+' --- Personnes ---
+Private mP() As TPerson
+Private mN As Long
+Private mIdx As Object             ' adresse -> indice
+Private mDrop As Object            ' adresse ecartee -> motif
+Private mKeyAddr As Object         ' cle de nom -> adresse vue sous ce nom
+Private mNameCache As Object       ' nom affiche -> cle
+Private mExCache As Object         ' adresse Exchange (EX) -> SMTP
+
+' --- Mails a ouvrir ---
+Private mQ() As TQueued
+Private mQN As Long
+Private mQIdx As Object            ' EntryID -> indice
+
+' --- Fiches existantes ---
+Private mExistAddr As Object       ' adresse -> libelle du dossier
+Private mExistName As Object       ' cle de nom -> "Nom (dossier)<TAB>EntryID<TAB>StoreID" de la fiche
+Private mCards As Long
+
+' --- Dossiers de contacts (destinations) ---
+Private mFldLabel() As String
+Private mFldStore() As String
+Private mFldId() As String
+Private mFldN As Long
+Private mFldDict As Object         ' libelle -> indice
+Private mDefaultIdx As Long        ' dossier ContactHarvestDefaultFolder (0 = aucun)
+
+' --- Boites du profil ---
+Private mStoreIds() As String
+Private mStoreNames() As String
+Private mStoreOk() As Boolean
+Private mScan() As Boolean
+Private mStoreContactsId() As String
+Private mStoreDefLabel() As String
+Private mStoreFirstLabel() As String   ' premier dossier de contacts de la boite (repli)
+Private mMainStore As Long             ' boite principale du profil (0 = inconnue)
+Private mStoreCount As Long
+Private mStoreLast() As Date           ' derniere analyse reussie de la boite (0 = jamais)
+Private mFromBy() As Date              ' debut de la periode lue, par boite
+Private mFilterBy() As String          ' filtre de date de la table, par boite
+
+' --- Dossiers de mails a lire ---
+Private mMailFolders As Collection ' "boite|EntryID|libelle"
+
+' --- Etat du classeur ---
+Private mIgnored As Object         ' adresse -> True (feuille Ignores + lignes Jamais)
+Private mIgnSheet As Object         ' adresse deja sur la feuille Ignores
+Private mIgnDom As Object          ' domaine ignore -> True (lignes "@domaine" de la feuille Ignores)
+Private mSettled As Object         ' adresse d'une ligne reglee (Cree / Ajoute / Deja) -> True
+Private mOld As Object             ' adresse -> sa ligne du classeur (tableau 1 a NCOLS, colonnes C_...)
+Private mNever As Collection       ' "adresse<TAB>nom" des lignes Jamais a deplacer
+Private mOldUnread As Boolean      ' feuille Contacts remplie mais en-tetes non reconnus
+
+' --- Identite ---
+Private mOwnAddr As String
+Private mOwnKeys As String
+
+' --- Reglages ---
+Private mDefMonths As Long
+Private mInternal As Boolean
+Private mWantSig As Boolean
+Private mMaxSig As Long
+Private mMaxOpen As Long
+Private mMaxMinutes As Long
+Private mProgressSec As Long
+Private mMaxRows As Long
+Private mSkipAddr() As String
+Private mDefaultFolderPat As String
+Private mCategory As String
+Private mContactSkip As String
+Private mJournal As Boolean        ' ligne de journal sur la fiche a chaque adresse ajoutee (classeur)
+
+' --- Demande ---
+Private mMonths As Long            ' mois lus (periode "D" : boites jamais analysees)
+Private mSince As Boolean          ' periode "depuis la derniere analyse"
+Private mSinceOldest As Date       ' dates extremes de derniere analyse des boites choisies
+Private mSinceNewest As Date
+Private mScanStart As Date         ' debut de cette analyse (memorise si elle aboutit)
+Private mWhereLabel As String
+
+' --- Avancement et compteurs ---
+Private mBusy As Boolean
+Private mColsFull As Boolean       ' colonnes A / Cc acceptees
+Private mColBcc As Boolean         ' colonne Cci acceptee
+Private mFilterOk As Boolean       ' filtre de date accepte par GetTable
+Private mStopped As Boolean
+Private mComputed As Boolean       ' ComputeRows a tourne (choix et dossiers poses)
+Private mFirstSig As Boolean
+Private mPhase As Long             ' 1 mails, 2 destinataires, 3 signatures
+Private mT0 As Double
+Private mLastToast As Double
+Private mCurFolder As Long
+Private mTotFolders As Long
+Private mRows As Long
+Private mSentRows As Long
+Private mOpened As Long
+Private mOpenSkipped As Long
+Private mQDone As Long
+Private mSigTodo As Long
+Private mSigDone As Long
+Private mSigUsed As Long
+Private mTableErrors As Long
+Private mRowsOut As Long
+Private mYesOut As Long
+Private mNewOut As Long            ' lignes ecrites : personnes nouvelles
+Private mOldOut As Long            ' lignes ecrites : deja dans la liste (revues ou reprises)
+Private mCarried As Long           ' lignes du classeur reprises sans avoir ete revues
+Private mOldKept As Boolean        ' ancienne liste illisible copiee dans une feuille a part
+Private mCapped As Long
+Private mScanSec As Double
+
+'=============================================================================
+' ModVersion - version REELLEMENT chargee dans le VBE.
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'=============================================================================
+' ContactHarvestScan  (ruban Contacts > Avance)
+' "Contacts a creer depuis les mails".
+'=============================================================================
+Public Sub ContactHarvestScan()
+    RunScan False
+End Sub
+
+'=============================================================================
+' ContactHarvestRefresh  (cible du differe "ContactScan" de modDefer : bouton
+' "Nouvelle analyse" du classeur)
+' Meme analyse, SANS question quand c'est possible : boites de la derniere
+' analyse (reponse memorisee) et periode "depuis la derniere analyse". Une
+' boite jamais analysee, ou rien de memorise : la question correspondante
+' est posee comme d'habitude. Pour changer de boites ou de periode :
+' ContactHarvestScan (ruban d'Outlook).
+'=============================================================================
+Public Sub ContactHarvestRefresh()
+    RunScan True
+End Sub
+
+Private Sub RunScan(ByVal quiet As Boolean)
+    Dim errNo As Long, errDesc As String, heavyOn As Boolean, wbPath As String
+    If mBusy Then
+        modUi.Inform T("Une analyse des contacts est d~ej~a en cours.", _
+                       "A contact scan is already running."), UiTitle()
+        Exit Sub
+    End If
+    mBusy = True
+    On Error GoTo ErrH
+
+    LoadSettings
+    ResetState
+    wbPath = WorkbookPath()
+    If Not FileExists(wbPath) Then
+        modUi.Fail T("Classeur introuvable :", "Workbook not found:") & vbCrLf & wbPath & vbCrLf & vbCrLf & _
+                   T("Place le classeur Nouveaux contacts.xlsm livr~e avec le toolkit dans ce dossier, puis relance.", _
+                     "Put the Nouveaux contacts.xlsm workbook shipped with the toolkit in this folder, then run again."), _
+                   UiTitle()
+        GoTo Done
+    End If
+    If Not WorkbookHasCode(wbPath) Then
+        modUi.Fail T("Le classeur Nouveaux contacts n'a pas encore son code.", _
+                     "The Nouveaux contacts workbook does not contain its code yet.") & vbCrLf & vbCrLf & _
+                   T("Ouvre-le dans Excel, colle modContactBook et ThisWorkbook (Alt+F11, voir LISEZMOI), enregistre, puis relance.", _
+                     "Open it in Excel, paste modContactBook and ThisWorkbook (Alt+F11, see the readme), save, then run again.") & _
+                   vbCrLf & vbCrLf & wbPath, UiTitle()
+        GoTo Done
+    End If
+
+    LoadStores
+    If mStoreCount = 0 Then GoTo Done
+    ' Actualisation (bouton du classeur) : boites de la derniere analyse et
+    ' periode "depuis la derniere analyse", sans question. Ce qui n'est pas
+    ' memorise (premiere fois, boite jamais analysee) est demande.
+    If quiet Then quiet = UseSavedStores()
+    If Not quiet Then
+        If Not AskStores() Then GoTo Done
+    End If
+    LoadLastScans
+    If quiet Then quiet = SetPeriod(PERIOD_SINCE, SavedMonths(), False)
+    If Not quiet Then
+        If Not AskPeriod() Then GoTo Done
+    End If
+    mScanStart = Now
+
+    ' Adresses "Jamais", domaines ignores et lignes deja dans la liste : lus
+    ' avant l'analyse.
+    If Not ReadWorkbookState(wbPath) Then GoTo Done
+
+    modUi.Toast T("Analyse des contacts lanc~ee", "Contact scan started") & vbLf & _
+                PeriodLabel(False) & " - " & mWhereLabel, uiInfo, True
+    modDefer.BeginHeavy
+    heavyOn = True
+    mT0 = modCommon.TickMs()
+    mLastToast = mT0
+
+    ' 1) Fiches existantes, dossiers de destination, dossiers de mails
+    WalkAllStores
+    mTotFolders = mMailFolders.Count
+    modDebugLog.DInfo MOD_NAME, "Debut : boites=" & ScannedStoreCount() & " periode=" & _
+        IIf(mSince, "depuis la derniere analyse", mMonths & " mois") & _
+        " fiches=" & mCards & " dossiersContacts=" & mFldN & " dossiersMails=" & mTotFolders & _
+        " lignesClasseur=" & mOld.Count
+    If mTotFolders = 0 Then
+        modDefer.EndHeavy
+        heavyOn = False
+        modUi.Inform T("Aucun dossier de mails dans la ou les bo~ites choisies.", _
+                       "No mail folder in the chosen mailbox(es)."), UiTitle()
+        GoTo Done
+    End If
+
+    ' 2) Mails en mode liste, 3) destinataires sans adresse visible
+    mPhase = 1
+    ScanAllFolders
+    mPhase = 2
+    ResolveQueue
+
+    ' 4) Noms, 5) signatures
+    FinalizeNames
+    If mWantSig And mMaxSig > 0 Then
+        mPhase = 3
+        ReadSignatures
+    End If
+    mScanSec = modCommon.ElapsedMs(mT0) / 1000#
+    modDefer.EndHeavy
+    heavyOn = False
+    modDebugLog.DInfo MOD_NAME, "Analyse terminee : mails=" & mRows & " envois=" & mSentRows & _
+        " ouverts=" & mOpened & " nonOuverts=" & mOpenSkipped & " signaturesLues=" & mSigDone & _
+        " signaturesRetenues=" & mSigUsed & _
+        " personnes=" & mN & " ecartees=" & mDrop.Count & " tablesRefusees=" & mTableErrors & _
+        " duree=" & CLng(mScanSec) & "s" & IIf(mStopped, " (ARRETEE : delai maximum)", "")
+
+    ' 6) Classeur, puis date de cette analyse (si elle a abouti)
+    WriteWorkbook wbPath
+    SaveLastScans
+    ShowFinal
+
+Done:
+    If heavyOn Then modDefer.EndHeavy
+    heavyOn = False
+    ReleaseState
+    mBusy = False
+    Exit Sub
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    On Error Resume Next
+    modDebugLog.DError MOD_NAME, "RunScan err " & errNo & " - " & errDesc
+    If heavyOn Then modDefer.EndHeavy
+    heavyOn = False
+    ReleaseState
+    mBusy = False
+    modUi.Fail T("Erreur : ", "Error: ") & errNo & " - " & errDesc, UiTitle()
+End Sub
+
+'=============================================================================
+' ContactHarvestRemote  (canal de commandes : bouton "Nouvelle analyse" du
+' classeur -> note "TOOLKIT|CONTACT_SCAN|horodatage" -> ThisOutlookSession
+' v10.21, qui passe l'horodatage de la commande)
+' CONTEXTE EVENEMENT : ni fenetre ni traitement ici. Accuse de reception
+' dans le registre (HKCU Toolkit\ContactHarvest, valeur RemoteAck =
+' "horodatage|etat" ; QUEUED = analyse programmee, BUSY = une analyse tourne
+' deja, NODEFER = modDefer trop ancien pour la lancer) : le classeur le lit
+' SANS appeler Outlook, qui sera peut-etre en train de poser une question
+' (un appel d'Excel resterait alors en attente). Puis l'actualisation est
+' lancee par modDefer (cle "ContactScan", v1.19 -> ContactHarvestRefresh).
+' Jamais d'erreur.
+'=============================================================================
+Public Sub ContactHarvestRemote(ByVal stamp As String)
+    On Error Resume Next
+    If mBusy Then
+        SaveSetting REG_APP, REG_SECTION, REG_REMOTE_ACK, stamp & "|BUSY"
+        modDebugLog.DInfo MOD_NAME, "Demande du classeur ignoree : une analyse est deja en cours"
+        Exit Sub
+    End If
+    ' modDefer d'avant la v1.19 : il ne connait pas la cle, rien ne se
+    ' lancerait et personne ne le saurait.
+    If Not VersionAtLeast(modDefer.ModVersion(), 1, 19) Then
+        SaveSetting REG_APP, REG_SECTION, REG_REMOTE_ACK, stamp & "|NODEFER"
+        modDebugLog.DError MOD_NAME, "Demande du classeur refusee : modDefer v1.19 requis (cle ContactScan)"
+        Exit Sub
+    End If
+    SaveSetting REG_APP, REG_SECTION, REG_REMOTE_ACK, stamp & "|QUEUED"
+    modDefer.ArmUnique DEFER_KEY, 1
+    modDebugLog.DInfo MOD_NAME, "Analyse demandee par le classeur"
+End Sub
+
+' "v1.19 - 2026-12-02" est-il au moins la version major.minor demandee ?
+' (1.9 est PLUS ANCIEN que 1.19 : les deux nombres sont compares un a un.)
+Private Function VersionAtLeast(ByVal ver As String, ByVal major As Long, ByVal minor As Long) As Boolean
+    Dim parts() As String, p As Long
+    ver = Trim$(ver)
+    If LCase$(Left$(ver, 1)) = "v" Then ver = Mid$(ver, 2)
+    p = InStr(ver, " ")
+    If p > 0 Then ver = Left$(ver, p - 1)
+    parts = Split(ver, ".")
+    If UBound(parts) < 1 Then Exit Function
+    If Not (parts(0) Like "#" Or parts(0) Like "##") Then Exit Function
+    If Not (parts(1) Like "#" Or parts(1) Like "##" Or parts(1) Like "###") Then Exit Function
+    VersionAtLeast = (CLng(parts(0)) > major) Or (CLng(parts(0)) = major And CLng(parts(1)) >= minor)
+End Function
+
+'=============================================================================
+' Reglages et etat
+'=============================================================================
+Private Sub LoadSettings()
+    Dim s As String
+    modConfig.EnsureLoaded
+    mDefMonths = modConfig.CfgL("ContactHarvestMonths", 6)
+    If mDefMonths < 1 Then mDefMonths = 1
+    If mDefMonths > 120 Then mDefMonths = 120
+    mInternal = modConfig.CfgB("ContactHarvestInternal", False)
+    mWantSig = modConfig.CfgB("ContactHarvestSignatures", True)
+    mMaxSig = modConfig.CfgL("ContactHarvestMaxSignatures", 300)
+    If mMaxSig < 0 Then mMaxSig = 0
+    If mMaxSig > 5000 Then mMaxSig = 5000
+    mMaxOpen = modConfig.CfgL("ContactHarvestMaxOpen", 1500)
+    If mMaxOpen < 0 Then mMaxOpen = 0
+    If mMaxOpen > 20000 Then mMaxOpen = 20000
+    mMaxMinutes = modConfig.CfgL("ContactHarvestMaxMinutes", 20)
+    If mMaxMinutes < 0 Then mMaxMinutes = 0
+    mProgressSec = modConfig.CfgL("ContactHarvestProgressSec", 30)
+    If mProgressSec < 0 Then mProgressSec = 0
+    If mProgressSec > 0 And mProgressSec < 10 Then mProgressSec = 10
+    mMaxRows = modConfig.CfgL("ContactHarvestMaxRows", 3000)
+    If mMaxRows < 100 Then mMaxRows = 100
+    If mMaxRows > 20000 Then mMaxRows = 20000
+    s = LCase$(Replace(modConfig.Cfg("ContactHarvestSkipAddresses", ""), " ", ""))
+    If Len(s) = 0 Then s = DEFAULT_SKIP_ADDR
+    mSkipAddr = Split(s, "|")
+    mDefaultFolderPat = Trim$(modConfig.Cfg("ContactHarvestDefaultFolder", ""))
+    mCategory = Trim$(modConfig.Cfg("ContactHarvestCategory", ""))
+    mJournal = modConfig.CfgB("ContactHarvestJournal", True)
+    mContactSkip = modConfig.Cfg("ContactSkipFolders", "")
+    If Len(Trim$(mContactSkip)) = 0 Then mContactSkip = modContactCommon.ContactSkipDefault()
+End Sub
+
+Private Sub ResetState()
+    mN = 0
+    ReDim mP(1 To 256)
+    mQN = 0
+    ReDim mQ(1 To 256)
+    mFldN = 0
+    ReDim mFldLabel(1 To 32)
+    ReDim mFldStore(1 To 32)
+    ReDim mFldId(1 To 32)
+    mDefaultIdx = 0
+    Set mIdx = NewDict()
+    Set mDrop = NewDict()
+    Set mKeyAddr = NewDict()
+    Set mNameCache = NewDict()
+    Set mExCache = NewDict()
+    Set mQIdx = NewDict()
+    Set mExistAddr = NewDict()
+    Set mExistName = NewDict()
+    Set mFldDict = NewDict()
+    mFldDict.CompareMode = vbTextCompare
+    Set mIgnored = NewDict()
+    Set mIgnSheet = NewDict()
+    Set mIgnDom = NewDict()
+    Set mSettled = NewDict()
+    Set mOld = NewDict()
+    Set mNever = New Collection
+    Set mMailFolders = New Collection
+    mOldUnread = False
+    mCards = 0
+    mMonths = 0
+    mSince = False
+    mSinceOldest = 0
+    mSinceNewest = 0
+    mScanStart = Now
+    mWhereLabel = ""
+    mColsFull = True
+    mColBcc = True
+    mFilterOk = True
+    mStopped = False
+    mComputed = False
+    mFirstSig = True
+    mPhase = 0
+    mT0 = modCommon.TickMs()
+    mLastToast = mT0
+    mCurFolder = 0
+    mTotFolders = 0
+    mRows = 0
+    mSentRows = 0
+    mOpened = 0
+    mOpenSkipped = 0
+    mQDone = 0
+    mSigTodo = 0
+    mSigDone = 0
+    mSigUsed = 0
+    mTableErrors = 0
+    mRowsOut = 0
+    mYesOut = 0
+    mNewOut = 0
+    mOldOut = 0
+    mCarried = 0
+    mOldKept = False
+    mCapped = 0
+    mScanSec = 0
+    modContactCommon.OwnIdentity mOwnAddr, mOwnKeys
+End Sub
+
+Private Sub ReleaseState()
+    On Error Resume Next
+    Erase mP
+    Erase mQ
+    mN = 0
+    mQN = 0
+    Set mIdx = Nothing
+    Set mDrop = Nothing
+    Set mKeyAddr = Nothing
+    Set mNameCache = Nothing
+    Set mExCache = Nothing
+    Set mQIdx = Nothing
+    Set mExistAddr = Nothing
+    Set mExistName = Nothing
+    Set mFldDict = Nothing
+    Set mIgnored = Nothing
+    Set mIgnSheet = Nothing
+    Set mIgnDom = Nothing
+    Set mSettled = Nothing
+    Set mOld = Nothing
+    Set mNever = Nothing
+    Set mMailFolders = Nothing
+    Err.Clear
+End Sub
+
+Private Function NewDict() As Object
+    Set NewDict = CreateObject("Scripting.Dictionary")
+End Function
+
+Private Function WorkbookPath() As String
+    Dim o As String
+    o = Trim$(modConfig.Cfg("ContactHarvestWorkbookPath", ""))
+    If Len(o) > 0 Then
+        WorkbookPath = o
+    Else
+        WorkbookPath = modConfig.WorkbooksDir() & "\" & _
+                       modConfig.Cfg("ContactHarvestWorkbookFilename", DEFAULT_WB_NAME)
+    End If
+End Function
+
+Private Function FileExists(ByVal path As String) As Boolean
+    On Error Resume Next
+    Dim fso As Object
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    FileExists = fso.FileExists(path)
+    Err.Clear
+End Function
+
+' Le classeur contient-il un projet VBA (code colle puis enregistre) ? Lu
+' dans le FICHIER, sans Excel : un .xlsm est une archive dont les noms de
+' parties sont ecrits en clair ; "vbaProject.bin" n'y figure que si du code
+' a ete enregistre. Pourquoi : un classeur a ruban SANS son code affiche a
+' l'ouverture "impossible d'executer la macro Rbn_OnLoad" ; dans un Excel
+' pilote en arriere-plan, ce message est invisible et Outlook attendrait
+' sans fin. Fichier illisible (verrouille) ou tres gros : True (on ne
+' bloque pas ; un classeur deja ouvert dans Excel n'est pas rouvert).
+Private Function WorkbookHasCode(ByVal path As String) As Boolean
+    Dim f As Integer, isOpen As Boolean, n As Long, buf() As Byte, pat() As Byte
+    Dim m As Long, i As Long, j As Long, mark As String
+    On Error GoTo Unknown
+    WorkbookHasCode = True
+    mark = "vbaProject.bin"
+    m = Len(mark)
+    ReDim pat(0 To m - 1)
+    For i = 1 To m
+        pat(i - 1) = Asc(Mid$(mark, i, 1))
+    Next i
+    f = FreeFile
+    Open path For Binary Access Read Shared As #f
+    isOpen = True
+    n = LOF(f)
+    If n >= m And n <= MAX_CODE_SCAN Then
+        ReDim buf(0 To n - 1)
+        Get #f, 1, buf
+        WorkbookHasCode = False
+        For i = 0 To n - m
+            If buf(i) = pat(0) Then
+                j = 1
+                Do While j < m
+                    If buf(i + j) <> pat(j) Then Exit Do
+                    j = j + 1
+                Loop
+                If j = m Then
+                    WorkbookHasCode = True
+                    Exit For
+                End If
+            End If
+        Next i
+    End If
+    Close #f
+    Exit Function
+Unknown:
+    On Error Resume Next
+    If isOpen Then Close #f
+    WorkbookHasCode = True
+End Function
+
+'=============================================================================
+' Boites du profil
+'=============================================================================
+Private Sub LoadStores()
+    On Error Resume Next
+    Dim sts As Object, st As Object, i As Long, typ As Long
+    mStoreCount = 0
+    Set sts = Application.Session.Stores
+    mStoreCount = sts.Count
+    If mStoreCount < 1 Then
+        mStoreCount = 0
+        Exit Sub
+    End If
+    ReDim mStoreIds(1 To mStoreCount)
+    ReDim mStoreNames(1 To mStoreCount)
+    ReDim mStoreOk(1 To mStoreCount)
+    ReDim mScan(1 To mStoreCount)
+    ReDim mStoreContactsId(1 To mStoreCount)
+    ReDim mStoreDefLabel(1 To mStoreCount)
+    ReDim mStoreFirstLabel(1 To mStoreCount)
+    ReDim mStoreLast(1 To mStoreCount)
+    ReDim mFromBy(1 To mStoreCount)
+    ReDim mFilterBy(1 To mStoreCount)
+    mMainStore = 0
+    For i = 1 To mStoreCount
+        Set st = Nothing
+        Set st = sts.Item(i)
+        If Not st Is Nothing Then
+            mStoreIds(i) = modContactCommon.SafeStr(st.StoreID)
+            mStoreNames(i) = modContactCommon.SafeStr(st.DisplayName)
+            typ = -1
+            typ = st.ExchangeStoreType
+            mStoreOk(i) = (Len(mStoreIds(i)) > 0 And typ <> STORE_PUBLIC)
+        End If
+    Next i
+    Err.Clear
+End Sub
+
+' Boite d'indice i, verifiee par son StoreID (l'ordre de Stores peut bouger).
+Private Function StoreAt(ByVal i As Long) As Object
+    On Error Resume Next
+    Dim sts As Object, st As Object, k As Long, n As Long
+    Set sts = Application.Session.Stores
+    Set st = sts.Item(i)
+    If Not st Is Nothing Then
+        If st.StoreID = mStoreIds(i) Then
+            Set StoreAt = st
+            Exit Function
+        End If
+    End If
+    n = sts.Count
+    For k = 1 To n
+        Set st = Nothing
+        Set st = sts.Item(k)
+        If Not st Is Nothing Then
+            If st.StoreID = mStoreIds(i) Then
+                Set StoreAt = st
+                Exit Function
+            End If
+        End If
+    Next k
+    Err.Clear
+End Function
+
+Private Function StoreIndexOf(ByVal storeId As String) As Long
+    Dim i As Long
+    For i = 1 To mStoreCount
+        If mStoreIds(i) = storeId Then
+            StoreIndexOf = i
+            Exit Function
+        End If
+    Next i
+End Function
+
+'=============================================================================
+' Les deux questions : boites, profondeur
+'=============================================================================
+Private Function AskStores() As Boolean
+    Dim ans As String, errLine As String, defAns As String, lst As String, saved As String
+    Dim map() As Long, n As Long, i As Long, k As Long, curIdx As Long, cur As Object
+    Dim parts() As String, p As Long, num As Long, picked As String, nPicked As Long, pickedNames As String
+    ReDim map(0 To mStoreCount)
+    On Error Resume Next
+    Set cur = modStoreContext.CurrentStore()
+    If Not cur Is Nothing Then curIdx = StoreIndexOf(cur.StoreID)
+    Err.Clear
+    On Error GoTo 0
+    saved = GetSetting(REG_APP, REG_SECTION, "Stores", "")
+    For i = 1 To mStoreCount
+        If mStoreOk(i) Then
+            n = n + 1
+            map(n) = i
+            lst = lst & "   " & n & " - " & modContactCommon.AnsiOnly(mStoreNames(i))
+            If i = curIdx Then lst = lst & "   " & T("[bo~ite courante]", "[current mailbox]")
+            lst = lst & vbCrLf
+            If Len(saved) > 0 And saved <> "*" Then
+                If InStr(1, "|" & saved & "|", "|" & mStoreNames(i) & "|", vbTextCompare) > 0 Then
+                    defAns = defAns & IIf(Len(defAns) > 0, ",", "") & CStr(n)
+                End If
+            End If
+        End If
+    Next i
+    If n = 0 Then Exit Function
+    If saved = "*" Then defAns = "0"
+    If Len(defAns) = 0 Then
+        For k = 1 To n
+            If map(k) = curIdx Then defAns = CStr(k)
+        Next k
+    End If
+    If Len(defAns) = 0 Then defAns = "1"
+    Do
+        ' MSGLOOP-OK : une ligne par boite du profil (quelques-unes).
+        ans = Trim$(modUi.AskText(errLine & _
+              T("Quelles bo~ites analyser ?", "Which mailboxes should be scanned?") & vbCrLf & vbCrLf & _
+              "   0 - " & T("Toutes les bo~ites", "All mailboxes") & vbCrLf & lst & vbCrLf & _
+              T("Num~ero(s), s~epar~es par des virgules (ex. 1,3) :", _
+                "Number(s), comma-separated (e.g. 1,3):"), UiTitle(), defAns))
+        If Len(ans) = 0 Then Exit Function
+        For i = 1 To mStoreCount
+            mScan(i) = False
+        Next i
+        picked = "|"
+        nPicked = 0
+        pickedNames = ""
+        If ans = "0" Then
+            For k = 1 To n
+                mScan(map(k)) = True
+            Next k
+            SaveSetting REG_APP, REG_SECTION, "Stores", "*"
+            mWhereLabel = T("toutes les bo~ites (", "all mailboxes (") & n & ")"
+            AskStores = True
+            Exit Function
+        End If
+        parts = Split(Replace(Replace(ans, ";", ","), " ", ","), ",")
+        errLine = ""
+        For p = LBound(parts) To UBound(parts)
+            If Len(parts(p)) > 0 Then
+                num = -1
+                If parts(p) Like "#" Or parts(p) Like "##" Then num = CLng(parts(p))
+                If num < 1 Or num > n Then
+                    errLine = T("R~eponse non comprise : ", "Answer not understood: ") & Shorten(ans, 20) & vbCrLf & vbCrLf
+                    Exit For
+                End If
+                If InStr(picked, "|" & num & "|") = 0 Then
+                    picked = picked & num & "|"
+                    nPicked = nPicked + 1
+                    mScan(map(num)) = True
+                    pickedNames = pickedNames & IIf(Len(pickedNames) > 0, "|", "") & mStoreNames(map(num))
+                End If
+            End If
+        Next p
+        If Len(errLine) = 0 And nPicked > 0 Then
+            SaveSetting REG_APP, REG_SECTION, "Stores", pickedNames
+            mWhereLabel = Replace(pickedNames, "|", ", ")
+            AskStores = True
+            Exit Function
+        End If
+        If Len(errLine) = 0 Then errLine = T("R~eponse non comprise : ", "Answer not understood: ") & _
+                                           Shorten(ans, 20) & vbCrLf & vbCrLf
+    Loop
+End Function
+
+' Boites de la derniere analyse (reponse memorisee) reprises sans question.
+' False si rien n'est memorise ou si aucune de ces boites n'est ouverte.
+Private Function UseSavedStores() As Boolean
+    Dim saved As String, i As Long, n As Long, names As String
+    saved = GetSetting(REG_APP, REG_SECTION, "Stores", "")
+    If Len(saved) = 0 Then Exit Function
+    For i = 1 To mStoreCount
+        mScan(i) = False
+        If mStoreOk(i) Then
+            If saved = "*" Then
+                mScan(i) = True
+            ElseIf InStr(1, "|" & saved & "|", "|" & mStoreNames(i) & "|", vbTextCompare) > 0 Then
+                mScan(i) = True
+            End If
+            If mScan(i) Then
+                n = n + 1
+                If Len(names) > 0 Then names = names & ", "
+                names = names & mStoreNames(i)
+            End If
+        End If
+    Next i
+    If n = 0 Then Exit Function
+    If saved = "*" Then
+        mWhereLabel = T("toutes les bo~ites (", "all mailboxes (") & n & ")"
+    Else
+        mWhereLabel = names
+    End If
+    UseSavedStores = True
+End Function
+
+'=============================================================================
+' Periode : "D" (depuis la derniere analyse) ou un nombre de mois
+'=============================================================================
+' Derniere analyse reussie de chaque boite (registre ; 0 = jamais).
+Private Sub LoadLastScans()
+    Dim i As Long
+    For i = 1 To mStoreCount
+        mStoreLast(i) = 0
+        If mStoreOk(i) Then mStoreLast(i) = ParseStamp(GetSetting(REG_APP, REG_SECTION, LastKey(i), ""))
+    Next i
+End Sub
+
+Private Function LastKey(ByVal i As Long) As String
+    LastKey = "Last|" & Replace(mStoreNames(i), "\", "/")
+End Function
+
+' "aaaa-mm-jj hh:nn:ss" -> date ; 0 si illisible ou dans le futur.
+Private Function ParseStamp(ByVal s As String) As Date
+    Dim d As Date
+    On Error Resume Next
+    If Not (s Like "####-##-## ##:##:##") Then Exit Function
+    d = DateSerial(CInt(Mid$(s, 1, 4)), CInt(Mid$(s, 6, 2)), CInt(Mid$(s, 9, 2))) + _
+        TimeSerial(CInt(Mid$(s, 12, 2)), CInt(Mid$(s, 15, 2)), CInt(Mid$(s, 18, 2)))
+    If Err.Number <> 0 Then d = 0
+    Err.Clear
+    If d > Now + 1 Then d = 0
+    ParseStamp = d
+End Function
+
+' Boites choisies : dates extremes de derniere analyse, nombre de boites
+' deja analysees (nLast) et jamais analysees (nNever).
+Private Sub LastScanSpan(ByRef oldest As Date, ByRef newest As Date, ByRef nLast As Long, ByRef nNever As Long)
+    Dim i As Long
+    oldest = 0
+    newest = 0
+    nLast = 0
+    nNever = 0
+    For i = 1 To mStoreCount
+        If mScan(i) Then
+            If mStoreLast(i) > 0 Then
+                nLast = nLast + 1
+                If nLast = 1 Or mStoreLast(i) < oldest Then oldest = mStoreLast(i)
+                If mStoreLast(i) > newest Then newest = mStoreLast(i)
+            Else
+                nNever = nNever + 1
+            End If
+        End If
+    Next i
+End Sub
+
+' Nombre de mois memorise (reponse precedente), sinon ContactHarvestMonths.
+Private Function SavedMonths() As Long
+    Dim s As String
+    SavedMonths = mDefMonths
+    s = GetSetting(REG_APP, REG_SECTION, "Months", "")
+    If s Like "#" Or s Like "##" Or s Like "###" Then
+        If CLng(s) >= 1 And CLng(s) <= 120 Then SavedMonths = CLng(s)
+    End If
+End Function
+
+Private Function AskPeriod() As Boolean
+    Dim ans As String, errLine As String, defAns As String, months As Long, body As String
+    Dim oldest As Date, newest As Date, nLast As Long, nNever As Long
+    months = SavedMonths()
+    LastScanSpan oldest, newest, nLast, nNever
+    If nLast > 0 Then
+        body = T("Sur quelle p~eriode ?", "Over which period?") & vbCrLf & vbCrLf & _
+               "   " & PERIOD_SINCE & " - " & T("depuis la derni~fre analyse (", "since the last scan (") & _
+               DayRange(oldest, newest) & ")" & vbCrLf
+        If nNever > 0 Then
+            body = body & "         " & T("bo~ite jamais analys~ee : ", "mailbox never scanned: ") & _
+                   months & T(" mois", " months") & vbCrLf
+        End If
+        body = body & "   " & T("ou un nombre de mois en arri~fre (1 ~a 120)", _
+                               "or a number of months back (1 to 120)") & vbCrLf & vbCrLf & _
+               T("R~eponse :", "Answer:")
+        defAns = PERIOD_SINCE
+    Else
+        body = T("Profondeur de l'analyse : combien de mois en arri~fre, ~a partir d'aujourd'hui ?", _
+                 "Scan depth: how many months back from today?") & vbCrLf & vbCrLf & _
+               T("Nombre de mois (1 ~a 120) :", "Number of months (1 to 120):")
+        defAns = CStr(months)
+    End If
+    Do
+        ans = Trim$(modUi.AskText(errLine & body, UiTitle(), defAns))
+        If Len(ans) = 0 Then Exit Function
+        If SetPeriod(ans, months, True) Then
+            AskPeriod = True
+            Exit Function
+        End If
+        errLine = T("R~eponse non comprise : ", "Answer not understood: ") & Shorten(ans, 20) & vbCrLf & vbCrLf
+    Loop
+End Function
+
+' Periode demandee -> debut de la periode lue et filtre de date, PAR BOITE.
+'   ans    : "D" (depuis la derniere analyse ; refuse si aucune boite
+'            choisie n'a deja ete analysee) ou un nombre de mois (1 a 120).
+'   months : mois lus dans une boite jamais analysee (reponse "D").
+Private Function SetPeriod(ByVal ans As String, ByVal months As Long, ByVal remember As Boolean) As Boolean
+    Dim i As Long, v As Long, nLast As Long, nNever As Long, oldest As Date, newest As Date
+    ans = UCase$(Trim$(ans))
+    If ans = PERIOD_SINCE Then
+        LastScanSpan oldest, newest, nLast, nNever
+        If nLast = 0 Then Exit Function
+        mSince = True
+        mMonths = months
+    ElseIf ans Like "#" Or ans Like "##" Or ans Like "###" Then
+        v = CLng(ans)
+        If v < 1 Or v > 120 Then Exit Function
+        mSince = False
+        mMonths = v
+        If remember Then SaveSetting REG_APP, REG_SECTION, "Months", CStr(v)
+    Else
+        Exit Function
+    End If
+    mSinceOldest = oldest
+    mSinceNewest = newest
+    For i = 1 To mStoreCount
+        mFromBy(i) = DateAdd("m", -mMonths, Date)
+        If mSince Then
+            If mStoreLast(i) > 0 Then mFromBy(i) = DateAdd("d", -SINCE_MARGIN_DAYS, DayOf(mStoreLast(i)))
+        End If
+        mFilterBy(i) = "[ReceivedTime] >= '" & modCommon.FormatDaslDate(mFromBy(i)) & "'"
+    Next i
+    SetPeriod = True
+End Function
+
+Private Function DayOf(ByVal d As Date) As Date
+    DayOf = CDate(Int(CDbl(d)))
+End Function
+
+' "28/11/2026", ou "21/11/2026 ... 28/11/2026" si les deux jours different.
+Private Function DayRange(ByVal oldest As Date, ByVal newest As Date) As String
+    DayRange = Format$(oldest, "dd/mm/yyyy")
+    If DayOf(newest) > DayOf(oldest) Then DayRange = DayRange & " ... " & Format$(newest, "dd/mm/yyyy")
+End Function
+
+' Periode en clair : toast (bilingue) ou ligne "Derniere analyse" du
+' classeur (francais, comme tout le classeur).
+Private Function PeriodLabel(ByVal forSheet As Boolean) As String
+    If Not mSince Then
+        If forSheet Then
+            PeriodLabel = mMonths & " mois"
+        Else
+            PeriodLabel = mMonths & T(" mois", " months")
+        End If
+    ElseIf forSheet Then
+        PeriodLabel = A("depuis l'analyse du ") & DayRange(mSinceOldest, mSinceNewest)
+    Else
+        PeriodLabel = T("depuis l'analyse du ", "since the scan of ") & DayRange(mSinceOldest, mSinceNewest)
+    End If
+End Function
+
+' Analyse menee au bout ET classeur ecrit : son heure de DEBUT devient la
+' "derniere analyse" de chaque boite lue. Arret au delai maximum ou liste
+' ecrite en texte (classeur indisponible) : rien n'est memorise, la
+' prochaine reponse "D" relira la meme periode.
+Private Sub SaveLastScans()
+    Dim i As Long
+    On Error Resume Next
+    If mStopped Or mRowsOut < 0 Then Exit Sub
+    For i = 1 To mStoreCount
+        If mScan(i) Then SaveSetting REG_APP, REG_SECTION, LastKey(i), Format$(mScanStart, "yyyy-mm-dd hh:nn:ss")
+    Next i
+    Err.Clear
+End Sub
+
+' Nombre de boites retenues (journal).
+Private Function ScannedStoreCount() As Long
+    Dim i As Long
+    For i = 1 To mStoreCount
+        If mScan(i) Then ScannedStoreCount = ScannedStoreCount + 1
+    Next i
+End Function
+
+'=============================================================================
+' Une passe par boite : fiches existantes (toutes les boites), dossiers de
+' destination, dossiers de mails (boites choisies).
+'=============================================================================
+Private Sub WalkAllStores()
+    On Error Resume Next
+    Dim i As Long, st As Object, defFld As Object, skipIds As String, mainId As String
+    mainId = modContactCommon.SafeStr(Application.Session.DefaultStore.StoreID)
+    Err.Clear
+    For i = 1 To mStoreCount
+        If Len(mainId) > 0 And mStoreIds(i) = mainId Then mMainStore = i
+        If mStoreOk(i) Then
+            Set st = Nothing
+            Set st = StoreAt(i)
+            If Not st Is Nothing Then
+                Set defFld = Nothing
+                Set defFld = st.GetDefaultFolder(OL_FOLDER_CONTACTS)
+                mStoreContactsId(i) = ""
+                If Not defFld Is Nothing Then mStoreContactsId(i) = modContactCommon.SafeStr(defFld.EntryID)
+                Err.Clear
+                skipIds = SpecialFolderIds(st)
+                WalkTree st.GetRootFolder, i, skipIds, 0
+                Err.Clear
+            End If
+        End If
+        DoEvents
+    Next i
+    ResolveDefaultFolder
+    Err.Clear
+End Sub
+
+' depth : 0 = racine de la boite (jamais un dossier de mails a lire).
+Private Sub WalkTree(ByVal fld As Object, ByVal sIdx As Long, ByVal skipIds As String, ByVal depth As Long)
+    On Error Resume Next
+    Dim fid As String, itemType As Long, subs As Object, child As Object
+    If depth > MAX_DEPTH Then Exit Sub
+    fid = modContactCommon.SafeStr(fld.EntryID)
+    If Len(fid) = 0 Then Exit Sub
+    If InStr(skipIds, "|" & fid & "|") > 0 Then Exit Sub
+    If modContactCommon.IsHiddenFolder(fld) Then Exit Sub
+    itemType = -1
+    itemType = fld.DefaultItemType
+    If itemType = OL_CONTACT_ITEM Then
+        If Not modContactCommon.IsSkippedFolder(fld, mContactSkip) Then IndexContactFolder fld, sIdx, fid
+    ElseIf itemType = OL_MAIL_ITEM And depth > 0 Then
+        If mScan(sIdx) Then mMailFolders.Add CStr(sIdx) & "|" & fid & "|" & FolderLabelOf(fld)
+    End If
+    ' Sous-dossiers illisibles : sortir (sous On Error Resume Next, un For Each
+    ' sur Nothing executerait le corps une fois -> recursion sans fin).
+    Set subs = Nothing
+    Set subs = fld.Folders
+    If subs Is Nothing Then
+        Err.Clear
+        Exit Sub
+    End If
+    For Each child In subs
+        If Not child Is Nothing Then WalkTree child, sIdx, skipIds, depth + 1
+    Next child
+    Err.Clear
+End Sub
+
+' Elements supprimes, Boite d'envoi, Brouillons, Conflits, Problemes de
+' synchronisation (+ echecs locaux / serveur), Courrier indesirable, RSS.
+Private Function SpecialFolderIds(ByVal st As Object) As String
+    On Error Resume Next
+    Dim ids As Variant, k As Long, fld As Object, res As String
+    ids = Array(3, 4, 16, 19, 20, 21, 22, 23, 25)
+    res = "|"
+    For k = LBound(ids) To UBound(ids)
+        Set fld = Nothing
+        Set fld = st.GetDefaultFolder(CLng(ids(k)))
+        If Not fld Is Nothing Then res = res & modContactCommon.SafeStr(fld.EntryID) & "|"
+        Err.Clear
+    Next k
+    SpecialFolderIds = res
+End Function
+
+' "\\boite\Contacts\Pro" -> "boite > Contacts > Pro".
+Private Function FolderLabelOf(ByVal fld As Object) As String
+    Dim p As String
+    p = modContactCommon.SafeStr(fld.FolderPath)
+    If Left$(p, 2) = "\\" Then p = Mid$(p, 3)
+    FolderLabelOf = Replace(p, "\", " > ")
+End Function
+
+' Dossier de contacts : destination possible + adresses et noms de ses fiches.
+Private Sub IndexContactFolder(ByVal fld As Object, ByVal sIdx As Long, ByVal fid As String)
+    On Error Resume Next
+    Dim lbl As String, itms As Object, itm As Object, cnt As Long, n As Long
+    lbl = FolderLabelOf(fld)
+    n = 1
+    Do While mFldDict.Exists(lbl)
+        n = n + 1
+        lbl = FolderLabelOf(fld) & " (" & n & ")"
+    Loop
+    mFldN = mFldN + 1
+    If mFldN > UBound(mFldLabel) Then
+        ReDim Preserve mFldLabel(1 To mFldN * 2)
+        ReDim Preserve mFldStore(1 To mFldN * 2)
+        ReDim Preserve mFldId(1 To mFldN * 2)
+    End If
+    mFldLabel(mFldN) = lbl
+    mFldStore(mFldN) = mStoreIds(sIdx)
+    mFldId(mFldN) = fid
+    mFldDict(lbl) = mFldN
+    If fid = mStoreContactsId(sIdx) Then mStoreDefLabel(sIdx) = lbl
+    If Len(mStoreFirstLabel(sIdx)) = 0 Then mStoreFirstLabel(sIdx) = lbl
+
+    Set itms = fld.Items
+    Set itm = Nothing
+    Set itm = itms.GetFirst
+    Do While Not itm Is Nothing
+        If TypeName(itm) = "ContactItem" Then IndexCard itm, lbl, sIdx
+        cnt = cnt + 1
+        If (cnt Mod 200) = 0 Then
+            DoEvents
+            MaybeProgress
+        End If
+        Set itm = Nothing
+        Set itm = itms.GetNext
+    Loop
+    Set itms = Nothing
+    Err.Clear
+End Sub
+
+Private Sub IndexCard(ByVal ct As Object, ByVal lbl As String, ByVal sIdx As Long)
+    On Error Resume Next
+    Dim k As Long, adr As String, smtp As String, disp As String, key As String, info As String
+    mCards = mCards + 1
+    For k = 1 To 3
+        adr = ""                                      ' lecture refusee = adresse vide, pas la precedente
+        adr = LCase$(Trim$(modContactCommon.SafeStr(CallByName(ct, "Email" & k & "Address", VbGet))))
+        If Len(adr) > 0 Then
+            If Not mExistAddr.Exists(adr) Then mExistAddr.Add adr, lbl
+            ' Adresse Exchange interne ("/o=...") : son adresse SMTP aussi,
+            ' utile seulement quand les collegues sont gardes.
+            If mInternal And Left$(adr, 1) = "/" Then
+                smtp = ResolveEx(adr)
+                If Len(smtp) > 0 Then
+                    If Not mExistAddr.Exists(smtp) Then mExistAddr.Add smtp, lbl
+                End If
+            End If
+        End If
+    Next k
+    disp = Trim$(modContactCommon.SafeStr(ct.FullName))
+    If Len(disp) = 0 Then disp = Trim$(modContactCommon.SafeStr(ct.FirstName) & " " & modContactCommon.SafeStr(ct.LastName))
+    ' Nom -> fiche (la premiere trouvee sous ce nom). L'identifiant de la
+    ' fiche n'est lu que pour un nom nouveau.
+    key = NameKeyCached(Trim$(modContactCommon.SafeStr(ct.FirstName) & " " & modContactCommon.SafeStr(ct.LastName)))
+    If Len(key) > 0 Then
+        If Not mExistName.Exists(key) Then
+            info = CardInfo(ct, disp, lbl, sIdx)
+            mExistName.Add key, info
+        End If
+    End If
+    key = NameKeyCached(disp)
+    If Len(key) > 0 Then
+        If Not mExistName.Exists(key) Then
+            If Len(info) = 0 Then info = CardInfo(ct, disp, lbl, sIdx)
+            mExistName.Add key, info
+        End If
+    End If
+    Err.Clear
+End Sub
+
+' "Nom (dossier)<TAB>EntryID<TAB>StoreID" : libelle de la remarque, et
+' fiche visee par le choix "Ajouter" du classeur.
+Private Function CardInfo(ByVal ct As Object, ByVal disp As String, ByVal lbl As String, ByVal sIdx As Long) As String
+    On Error Resume Next
+    Dim eid As String
+    eid = modContactCommon.SafeStr(ct.EntryID)
+    CardInfo = Replace(disp, vbTab, " ") & " (" & lbl & ")" & vbTab & eid & vbTab & mStoreIds(sIdx)
+    Err.Clear
+End Function
+
+' Dossier de destination par defaut (ContactHarvestDefaultFolder : morceau
+' du libelle ; "\" accepte a la place de " > ").
+Private Sub ResolveDefaultFolder()
+    Dim pat As String, i As Long
+    mDefaultIdx = 0
+    pat = Replace(mDefaultFolderPat, "\", " > ")
+    If Len(pat) = 0 Then Exit Sub
+    For i = 1 To mFldN
+        If InStr(1, mFldLabel(i), pat, vbTextCompare) > 0 Then
+            mDefaultIdx = i
+            Exit Sub
+        End If
+    Next i
+    modDebugLog.DInfo MOD_NAME, "ContactHarvestDefaultFolder ne correspond a aucun dossier de contacts"
+End Sub
+
+' Dossier de destination propose : ContactHarvestDefaultFolder, sinon les
+' contacts de la boite du mail, sinon ceux de la boite principale, sinon le
+' premier dossier de contacts connu.
+Private Function DefaultFolderFor(ByVal sIdx As Long) As String
+    Dim lbl As String
+    If mDefaultIdx > 0 Then
+        DefaultFolderFor = mFldLabel(mDefaultIdx)
+        Exit Function
+    End If
+    lbl = StoreContactsLabel(sIdx)
+    If Len(lbl) = 0 Then lbl = StoreContactsLabel(mMainStore)
+    If Len(lbl) = 0 And mFldN > 0 Then lbl = mFldLabel(1)
+    DefaultFolderFor = lbl
+End Function
+
+' Dossier Contacts de la boite (a defaut : son premier dossier de contacts).
+Private Function StoreContactsLabel(ByVal sIdx As Long) As String
+    If sIdx < 1 Or sIdx > mStoreCount Then Exit Function
+    StoreContactsLabel = mStoreDefLabel(sIdx)
+    If Len(StoreContactsLabel) = 0 Then StoreContactsLabel = mStoreFirstLabel(sIdx)
+End Function
+
+'=============================================================================
+' Parcours des mails : chaque dossier lu en mode LISTE (Table Outlook)
+'=============================================================================
+Private Sub ScanAllFolders()
+    On Error Resume Next
+    Dim f As Variant, parts() As String, fld As Object, sIdx As Long, ns As Object, lbl As String
+    Set ns = Application.Session
+    mCurFolder = 0
+    For Each f In mMailFolders
+        If TimeUp() Then
+            mStopped = True
+            Exit For
+        End If
+        mCurFolder = mCurFolder + 1
+        parts = Split(CStr(f), "|")
+        If UBound(parts) >= 2 Then
+            sIdx = CLng(parts(0))
+            lbl = parts(2)
+            Set fld = Nothing
+            Err.Clear
+            Set fld = ns.GetFolderFromID(parts(1), mStoreIds(sIdx))
+            If Err.Number = 0 And Not fld Is Nothing Then ScanFolder fld, sIdx, lbl
+            Err.Clear
+        End If
+        DoEvents
+        MaybeProgress
+    Next f
+    Set fld = Nothing
+End Sub
+
+Private Sub ScanFolder(ByVal fld As Object, ByVal sIdx As Long, ByVal lbl As String)
+    On Error Resume Next
+    Dim tbl As Object, rw As Object, v As Variant, n As Long, e As Long
+    Set tbl = Nothing
+    Err.Clear
+    If mFilterOk Then
+        Set tbl = fld.GetTable(mFilterBy(sIdx))
+        If Err.Number <> 0 Or tbl Is Nothing Then
+            ' Filtre refuse : table complete, date verifiee ligne par ligne.
+            ' Le filtre n'est abandonne pour la suite que si la table
+            ' complete, elle, est acceptee (sinon c'est le dossier).
+            e = Err.Number
+            Err.Clear
+            Set tbl = Nothing
+            Set tbl = fld.GetTable()
+            If Err.Number = 0 And Not tbl Is Nothing Then
+                modDebugLog.DError MOD_NAME, "Filtre de date refuse (" & e & ") : tables completes"
+                mFilterOk = False
+            End If
+        End If
+    Else
+        Set tbl = fld.GetTable()
+    End If
+    If Err.Number <> 0 Or tbl Is Nothing Then
+        mTableErrors = mTableErrors + 1
+        If mTableErrors <= 3 Then
+            modDebugLog.DError MOD_NAME, "Table refusee (" & Err.Number & ") : " & lbl
+        End If
+        Err.Clear
+        Exit Sub
+    End If
+    If Not SetColumns(tbl) Then
+        mTableErrors = mTableErrors + 1
+        If mTableErrors <= 3 Then modDebugLog.DError MOD_NAME, "Colonnes refusees : " & lbl
+        Exit Sub
+    End If
+    Do Until tbl.EndOfTable
+        Set rw = Nothing
+        Set rw = tbl.GetNextRow
+        If rw Is Nothing Then Exit Do
+        v = Empty
+        v = rw.GetValues()
+        If IsArray(v) Then ProcessRow v, sIdx, lbl
+        Err.Clear
+        n = n + 1
+        If (n Mod 250) = 0 Then
+            DoEvents
+            If (n Mod 2000) = 0 Then
+                MaybeProgress
+                If TimeUp() Then
+                    mStopped = True
+                    Exit Do
+                End If
+            End If
+        End If
+    Loop
+    Set rw = Nothing
+    Set tbl = Nothing
+End Sub
+
+' Colonnes de la table ; Cci puis A / Cc abandonnees si Outlook les refuse.
+Private Function SetColumns(ByVal tbl As Object) As Boolean
+    On Error Resume Next
+    Dim attempt As Long
+    For attempt = 1 To 3
+        Err.Clear
+        tbl.Columns.RemoveAll
+        tbl.Columns.Add "EntryID"
+        tbl.Columns.Add "MessageClass"
+        tbl.Columns.Add "ReceivedTime"
+        tbl.Columns.Add "Subject"
+        tbl.Columns.Add PR_SENT_REP_NAME
+        tbl.Columns.Add PR_SENT_REP_SMTP
+        tbl.Columns.Add PR_SENT_REP_EMAIL
+        tbl.Columns.Add PR_SENDER_SMTP
+        tbl.Columns.Add "SenderName"
+        If Err.Number <> 0 Then
+            Err.Clear
+            Exit Function
+        End If
+        If mColsFull Then
+            tbl.Columns.Add PR_DISPLAY_TO
+            tbl.Columns.Add PR_DISPLAY_CC
+            If mColBcc Then tbl.Columns.Add PR_DISPLAY_BCC
+        End If
+        If Err.Number = 0 Then
+            SetColumns = True
+            Exit Function
+        End If
+        If mColBcc Then
+            modDebugLog.DError MOD_NAME, "Colonne Cci refusee (" & Err.Number & ") : Cci ignores"
+            mColBcc = False
+        ElseIf mColsFull Then
+            modDebugLog.DError MOD_NAME, "Colonnes A/Cc refusees (" & Err.Number & ") : destinataires ignores"
+            mColsFull = False
+        Else
+            Exit Function
+        End If
+    Next attempt
+    Err.Clear
+End Function
+
+' Une ligne de table = un mail. Expediteur (adresse visible dans la table)
+' et destinataires (noms, parfois avec adresse).
+Private Sub ProcessRow(ByRef v As Variant, ByVal sIdx As Long, ByVal lbl As String)
+    Dim b As Long, cls As String, kind As Long, isMtg As Boolean, sigOk As Boolean
+    Dim dt As Date, eid As String, subj As String, nm As String, smtp As String, raw As String
+    Dim snd As String, mine As Boolean, k As String, fl As Long
+    Dim toS As String, ccS As String, bccS As String
+    b = LBound(v)
+    cls = VStr(v(b + COL_CLASS))
+    kind = modSmtp.MessageClassKind(cls)
+    isMtg = (LCase$(Left$(cls, 28)) = "ipm.schedule.meeting.request")
+    If kind <> modSmtp.MSG_KIND_NORMAL And Not isMtg Then Exit Sub
+    dt = VDate(v(b + COL_DATE))
+    If dt < mFromBy(sIdx) Then Exit Sub               ' hors periode (0 = date illisible)
+    mRows = mRows + 1
+    eid = VStr(v(b + COL_ENTRYID))
+    subj = VStr(v(b + COL_SUBJECT))
+    sigOk = (LCase$(cls) = "ipm.note" Or LCase$(Left$(cls, 30)) = "ipm.note.smime.multipartsigned")
+
+    ' --- Expediteur ---
+    nm = VStr(v(b + COL_REPNAME))
+    If Len(nm) = 0 Then nm = VStr(v(b + COL_SNDNAME))
+    smtp = LCase$(Trim$(VStr(v(b + COL_REPSMTP))))
+    raw = LCase$(Trim$(VStr(v(b + COL_REPEMAIL))))
+    snd = LCase$(Trim$(VStr(v(b + COL_SNDSMTP))))
+    If InStr(smtp, "@") = 0 Then
+        smtp = ""
+        If InStr(raw, "@") > 0 And Left$(raw, 1) <> "/" Then
+            smtp = raw
+        ElseIf InStr(snd, "@") > 0 Then
+            smtp = snd
+        End If
+    End If
+    mine = IsOwnSender(smtp, raw, snd, nm)
+    If mine Then
+        mSentRows = mSentRows + 1
+    Else
+        If Len(smtp) = 0 And Left$(raw, 1) = "/" Then
+            ' Expediteur interne (adresse Exchange) : SMTP seulement si les
+            ' collegues sont gardes ; sinon son nom est retenu (vers son
+            ' adresse Exchange) pour ecarter ses mentions sans adresse sans
+            ' ouvrir de mail.
+            If mInternal Then smtp = ResolveEx(raw)
+            If Len(smtp) = 0 Then
+                k = NameKeyCached(CleanDisplay(nm, ""))
+                NoteKey k, raw
+            End If
+        End If
+        If Len(smtp) > 0 Then NotePerson smtp, nm, dt, FLAG_FROM, eid, sIdx, subj, lbl, True, sigOk
+    End If
+
+    ' --- Destinataires ---
+    If mColsFull Then
+        toS = VStr(v(b + COL_TO))
+        ccS = VStr(v(b + COL_CC))
+        If mine And mColBcc Then bccS = VStr(v(b + COL_BCC))
+        If mine Then fl = FLAG_TO Else fl = FLAG_COPY
+        If Len(toS) >= LONG_LIST Or Len(ccS) >= LONG_LIST Or Len(bccS) >= LONG_LIST Then
+            ' Liste longue : la table a pu la couper au milieu d'un nom.
+            If mine Then
+                ' Tes envois : mail relu en entier (tous ses destinataires).
+                QueueMail eid, sIdx, fl, dt, subj, lbl, IDENT_ALL
+                Exit Sub
+            End If
+            ' Mail recu : le dernier nom, peut-etre coupe, est ignore.
+            toS = WithoutLastPart(toS)
+            ccS = WithoutLastPart(ccS)
+        End If
+        ScanRecipients toS & ";" & ccS & ";" & bccS, dt, fl, eid, sIdx, subj, lbl
+    End If
+End Sub
+
+' Liste longue (peut-etre coupee) sans son dernier element ; liste courte
+' rendue telle quelle.
+Private Function WithoutLastPart(ByVal lst As String) As String
+    Dim p As Long
+    If Len(lst) < LONG_LIST Then
+        WithoutLastPart = lst
+        Exit Function
+    End If
+    p = InStrRev(lst, ";")
+    If p > 1 Then WithoutLastPart = Left$(lst, p - 1)
+End Function
+
+' Identifiant d'un destinataire affiche par un seul mot (prenom seul, liste
+' de diffusion) : "R:" + texte en minuscules. "" si vide.
+Private Function RawIdent(ByVal nm As String) As String
+    Dim s As String
+    s = LCase$(Trim$(Replace(Replace(nm, "'", ""), "|", " ")))
+    If Len(s) > 0 Then RawIdent = "R:" & s
+End Function
+
+' Cle de mKeyAddr d'un identifiant de la file : "K:<cle de nom>" -> la cle ;
+' "R:<texte>" -> tel quel ; mail a relire en entier ou vide -> "".
+Private Function IdentKey(ByVal ident As String) As String
+    If Left$(ident, 2) = "K:" Then
+        IdentKey = Mid$(ident, 3)
+    ElseIf Left$(ident, 2) = "R:" Then
+        IdentKey = ident
+    End If
+End Function
+
+' Expediteur = toi : une de tes adresses (alias compris), ton adresse
+' Exchange interne, ou - sans aucune adresse lisible - ton nom.
+Private Function IsOwnSender(ByVal smtp As String, ByVal raw As String, ByVal snd As String, _
+                             ByVal nm As String) As Boolean
+    Dim k As String
+    If InStr(smtp, "@") > 0 Then
+        If IsMine(smtp) Then
+            IsOwnSender = True
+            Exit Function
+        End If
+    End If
+    If InStr(snd, "@") > 0 Then
+        If IsMine(snd) Then
+            IsOwnSender = True
+            Exit Function
+        End If
+    End If
+    If Left$(raw, 1) = "/" Then
+        If InStr(mOwnAddr, "|" & raw & "|") > 0 Then
+            IsOwnSender = True
+            Exit Function
+        End If
+    End If
+    If Len(smtp) = 0 And Len(raw) = 0 Then
+        k = NameKeyCached(nm)
+        If Len(k) > 0 Then IsOwnSender = (InStr(mOwnKeys, "|" & k & "|") > 0)
+    End If
+End Function
+
+Private Function IsMine(ByVal adr As String) As Boolean
+    IsMine = (InStr(mOwnAddr, "|" & adr & "|") > 0)
+    If Not IsMine Then IsMine = modSmtp.IsMyAddress(adr)
+End Function
+
+' "Jean Dupont; Dupont, Marie (marie.dupont@x.fr); 'paul@y.fr'" : adresse
+' visible -> personne notee ; nom seul -> adresse deja vue sous ce nom, nom
+' d'une fiche existante (rien a faire) ou mail a ouvrir (file d'attente).
+Private Sub ScanRecipients(ByVal lst As String, ByVal dt As Date, ByVal fl As Long, ByVal eid As String, _
+                           ByVal sIdx As Long, ByVal subj As String, ByVal lbl As String)
+    Dim parts() As String, k As Long, p As String, adr As String, key As String
+    parts = Split(lst, ";")
+    For k = LBound(parts) To UBound(parts)
+        p = Trim$(parts(k))
+        If Len(p) > 1 Then
+            adr = ""
+            If InStr(p, "@") > 0 Then adr = modContactCommon.MailIn(p)
+            If Len(adr) > 0 Then
+                NotePerson adr, p, dt, fl, eid, sIdx, subj, lbl, False, False
+            Else
+                key = NameKeyCached(CleanDisplay(p, ""))
+                If Len(key) > 0 Then
+                    If InStr(mOwnKeys, "|" & key & "|") > 0 Then
+                        ' toi
+                    ElseIf mKeyAddr.Exists(key) Then
+                        NotePerson mKeyAddr(key), p, dt, fl, eid, sIdx, subj, lbl, False, False
+                    ElseIf mExistName.Exists(key) Then
+                        ' une fiche porte deja ce nom : rien a chercher
+                    Else
+                        QueueMail eid, sIdx, fl, dt, subj, lbl, "K:" & key
+                    End If
+                ElseIf fl = FLAG_TO Then
+                    ' Un seul mot (liste, service, prenom seul) : seulement tes envois.
+                    key = RawIdent(p)
+                    If Len(key) = 0 Then
+                        ' rien de lisible
+                    ElseIf mKeyAddr.Exists(key) Then
+                        NotePerson mKeyAddr(key), p, dt, fl, eid, sIdx, subj, lbl, False, False
+                    Else
+                        QueueMail eid, sIdx, fl, dt, subj, lbl, key
+                    End If
+                End If
+            End If
+        End If
+    Next k
+End Sub
+
+'=============================================================================
+' Personnes
+'=============================================================================
+Private Sub NotePerson(ByVal adr As String, ByVal nm As String, ByVal dt As Date, ByVal fl As Long, _
+                       ByVal eid As String, ByVal sIdx As Long, ByVal subj As String, ByVal lbl As String, _
+                       ByVal asSender As Boolean, ByVal sigOk As Boolean)
+    Dim i As Long, reason As Long, cleanNm As String, score As Long
+    adr = LCase$(Trim$(adr))
+    ' "" = nom reste introuvable ; "/o=..." = collegue (adresse Exchange).
+    If Len(adr) < 5 Or InStr(adr, "@") < 2 Or Left$(adr, 1) = "/" Then Exit Sub
+    cleanNm = CleanDisplay(nm, adr)
+    If Len(cleanNm) > 0 Then NoteKey NameKeyCached(cleanNm), adr
+    If mDrop.Exists(adr) Then Exit Sub
+    If mIdx.Exists(adr) Then
+        i = mIdx(adr)
+    Else
+        reason = DropReason(adr)
+        If reason > 0 Then
+            mDrop.Add adr, reason
+            Exit Sub
+        End If
+        i = AddPerson(adr)
+    End If
+    If mP(i).LastEid <> eid Then
+        mP(i).Count = mP(i).Count + 1
+        ' Mail plus recent que la ligne deja dans le classeur : s'ajoutera a
+        ' son compte (analyses cumulees, cf. MergeOld).
+        If dt > mP(i).OldDate Then mP(i).CountAfter = mP(i).CountAfter + 1
+        mP(i).LastEid = eid
+    End If
+    mP(i).Flags = mP(i).Flags Or fl
+    If dt >= mP(i).LastDate Then
+        mP(i).LastDate = dt
+        mP(i).SrcEid = eid
+        mP(i).SrcStore = sIdx
+        mP(i).SrcSubject = subj
+        mP(i).SrcFolder = lbl
+    End If
+    score = NameScore(cleanNm, asSender)
+    If score > mP(i).DispScore Then
+        mP(i).Disp = cleanNm
+        mP(i).DispScore = score
+    End If
+    If asSender And sigOk And Len(eid) > 0 Then
+        If dt > mP(i).SigDate Then
+            mP(i).SigEid = eid
+            mP(i).SigStore = sIdx
+            mP(i).SigDate = dt
+        End If
+    End If
+End Sub
+
+Private Function AddPerson(ByVal adr As String) As Long
+    Dim ub As Long
+    mN = mN + 1
+    ub = UBound(mP)
+    If mN > ub Then ReDim Preserve mP(1 To ub * 2)
+    mP(mN).Addr = adr
+    If mOld.Exists(adr) Then mP(mN).OldDate = OldDateOf(mOld(adr), C_LASTDATE)
+    mIdx.Add adr, mN
+    AddPerson = mN
+End Function
+
+Private Sub NoteKey(ByVal key As String, ByVal adr As String)
+    If Len(key) = 0 Or Len(adr) = 0 Then Exit Sub
+    If InStr(mOwnKeys, "|" & key & "|") > 0 Then Exit Sub
+    If Not mKeyAddr.Exists(key) Then mKeyAddr.Add key, adr
+End Sub
+
+' 0 = adresse retenue ; sinon motif d'exclusion.
+Private Function DropReason(ByVal adr As String) As Long
+    If IsMine(adr) Then
+        DropReason = DROP_OWN
+    ElseIf IsSkippedAddr(adr) Then
+        DropReason = DROP_AUTO
+    ElseIf Not mInternal And modSmtp.IsInternalSmtp(adr) Then
+        DropReason = DROP_INTERNAL
+    ElseIf mIgnored.Exists(adr) Then
+        DropReason = DROP_IGNORED
+    ElseIf DomainIgnored(adr) Then
+        DropReason = DROP_IGNORED
+    ElseIf mExistAddr.Exists(adr) Then
+        DropReason = DROP_EXISTING
+    End If
+End Function
+
+' L'adresse est-elle d'un domaine ignore (ligne "@domaine" de la feuille
+' Ignores) ? Le domaine exact, puis chaque domaine parent : "@groupe.fr"
+' couvre aussi x@filiale.groupe.fr.
+Private Function DomainIgnored(ByVal adr As String) As Boolean
+    Dim d As String, p As Long
+    If mIgnDom.Count = 0 Then Exit Function
+    p = InStr(adr, "@")
+    If p = 0 Then Exit Function
+    d = Mid$(adr, p + 1)
+    Do While InStr(d, ".") > 0
+        If mIgnDom.Exists(d) Then
+            DomainIgnored = True
+            Exit Function
+        End If
+        d = Mid$(d, InStr(d, ".") + 1)
+    Loop
+End Function
+
+' Une ligne de la feuille Ignores (colonne A, deja en minuscules) : adresse,
+' ou domaine entier ecrit "@domaine.fr" (ou "*@domaine.fr").
+Private Sub NoteIgnored(ByVal adr As String)
+    If Left$(adr, 1) = "*" Then adr = Mid$(adr, 2)
+    If Left$(adr, 1) = "@" Then
+        adr = Mid$(adr, 2)
+        If InStr(adr, ".") > 1 And InStr(adr, "@") = 0 And InStr(adr, " ") = 0 Then mIgnDom(adr) = True
+    ElseIf InStr(adr, "@") > 1 Then
+        mIgnored(adr) = True
+        mIgnSheet(adr) = True
+    End If
+End Sub
+
+' Envoi automatique (no-reply, notification...) ou adresse technique (=).
+Private Function IsSkippedAddr(ByVal adr As String) As Boolean
+    Dim k As Long
+    If InStr(adr, "=") > 0 Then
+        IsSkippedAddr = True
+        Exit Function
+    End If
+    For k = LBound(mSkipAddr) To UBound(mSkipAddr)
+        If Len(mSkipAddr(k)) > 0 Then
+            If InStr(adr, mSkipAddr(k)) > 0 Then
+                IsSkippedAddr = True
+                Exit Function
+            End If
+        End If
+    Next k
+End Function
+
+' Qualite d'un nom affiche : 0 aucun, 1 un mot (ou douteux), 2 prenom + nom,
+' +1 quand la personne se nomme elle-meme (expediteur).
+Private Function NameScore(ByVal cleanNm As String, ByVal asSender As Boolean) As Long
+    Dim words As Long
+    If Len(cleanNm) = 0 Then Exit Function
+    words = UBound(Split(cleanNm, " ")) + 1
+    If InStr(cleanNm, ",") > 0 And words = 1 Then words = 2
+    If words >= 2 And Len(NameKeyCached(cleanNm)) > 0 Then
+        NameScore = 2
+    Else
+        NameScore = 1
+    End If
+    If asSender Then NameScore = NameScore + 1
+End Function
+
+' Nom affiche nettoye : guillemets, adresse, complement entre parentheses ou
+' crochets, "[EXT]" en tete. "" si ce n'est qu'une adresse.
+Private Function CleanDisplay(ByVal nm As String, ByVal adr As String) As String
+    Dim s As String, p As Long, seps As Variant, k As Long, best As Long
+    s = Trim$(Replace(nm, Chr$(34), ""))
+    s = Replace(Replace(s, ChrW$(8220), ""), ChrW$(8221), "")
+    If Left$(s, 1) = "'" And Right$(s, 1) = "'" And Len(s) > 1 Then s = Mid$(s, 2, Len(s) - 2)
+    Do While Left$(s, 1) = "["
+        p = InStr(s, "]")
+        If p = 0 Then Exit Do
+        s = Trim$(Mid$(s, p + 1))
+    Loop
+    p = InStr(s, "<")
+    If p = 1 Then
+        s = ""
+    ElseIf p > 1 Then
+        s = Trim$(Left$(s, p - 1))
+    End If
+    seps = Array(" (", " [", " | ", " / ", " - ", " " & ChrW$(8211) & " ", " " & ChrW$(8212) & " ")
+    For k = LBound(seps) To UBound(seps)
+        p = InStr(s, CStr(seps(k)))
+        If p > 1 Then
+            If best = 0 Or p < best Then best = p
+        End If
+    Next k
+    If best > 0 Then s = Left$(s, best - 1)
+    s = modContactCommon.CollapseSpaces(Trim$(s))
+    If InStr(s, "@") > 0 Then s = ""
+    If Len(adr) > 0 And StrComp(s, adr, vbTextCompare) = 0 Then s = ""
+    If Len(s) > 80 Then s = ""
+    CleanDisplay = s
+End Function
+
+Private Function NameKeyCached(ByVal s As String) As String
+    Dim k As String
+    If Len(s) = 0 Then Exit Function
+    If mNameCache.Exists(s) Then
+        NameKeyCached = mNameCache(s)
+        Exit Function
+    End If
+    k = modContactCommon.NameKeySorted(s)
+    If mNameCache.Count > 60000 Then mNameCache.RemoveAll
+    mNameCache(s) = k
+    NameKeyCached = k
+End Function
+
+' Adresse Exchange (EX) d'un expediteur interne -> SMTP (cache).
+Private Function ResolveEx(ByVal raw As String) As String
+    On Error Resume Next
+    Dim rcp As Object, ex As Object, s As String
+    If mExCache.Exists(raw) Then
+        ResolveEx = mExCache(raw)
+        Exit Function
+    End If
+    Set rcp = Application.Session.CreateRecipient(raw)
+    If Not rcp Is Nothing Then
+        rcp.Resolve
+        If rcp.Resolved Then
+            Set ex = rcp.AddressEntry.GetExchangeUser
+            If Not ex Is Nothing Then s = LCase$(Trim$(modContactCommon.SafeStr(ex.PrimarySmtpAddress)))
+        End If
+    End If
+    If InStr(s, "@") = 0 Then s = ""
+    mExCache(raw) = s
+    ResolveEx = s
+    Err.Clear
+End Function
+
+'=============================================================================
+' Destinataires sans adresse visible : mails ouverts une fois
+'=============================================================================
+Private Sub QueueMail(ByVal eid As String, ByVal sIdx As Long, ByVal fl As Long, ByVal dt As Date, _
+                      ByVal subj As String, ByVal lbl As String, ByVal ident As String)
+    Dim qi As Long, ub As Long
+    If Len(eid) = 0 Then Exit Sub
+    If mQIdx.Exists(eid) Then
+        qi = mQIdx(eid)
+        If InStr(mQ(qi).Idents, "|" & ident & "|") = 0 Then mQ(qi).Idents = mQ(qi).Idents & ident & "|"
+        Exit Sub
+    End If
+    mQN = mQN + 1
+    ub = UBound(mQ)
+    If mQN > ub Then ReDim Preserve mQ(1 To ub * 2)
+    mQ(mQN).Eid = eid
+    mQ(mQN).StoreIdx = sIdx
+    mQ(mQN).Flag = fl
+    mQ(mQN).Dt = dt
+    mQ(mQN).Subj = subj
+    mQ(mQN).Folder = lbl
+    mQ(mQN).Idents = "|" & ident & "|"
+    mQIdx.Add eid, mQN
+End Sub
+
+' Tes envois d'abord (une personne a qui tu as ecrit compte plus), puis les
+' mails recus. Un nom resolu entre-temps (vu ailleurs avec son adresse)
+' evite d'ouvrir le mail.
+Private Sub ResolveQueue()
+    Dim pass As Long, qi As Long
+    If mQN = 0 Then Exit Sub
+    For pass = 1 To 2
+        For qi = 1 To mQN
+            If (pass = 1) = (mQ(qi).Flag = FLAG_TO) Then
+                If TimeUp() Then
+                    mStopped = True
+                    Exit For
+                End If
+                ResolveQueued qi
+                mQDone = mQDone + 1
+                If (mQDone Mod 20) = 0 Then
+                    DoEvents
+                    MaybeProgress
+                End If
+            End If
+        Next qi
+        If mStopped Then Exit For
+    Next pass
+End Sub
+
+Private Sub ResolveQueued(ByVal qi As Long)
+    On Error Resume Next
+    Dim ids() As String, k As Long, dk As String, pending As Boolean, readAll As Boolean
+    Dim itm As Object, rcps As Object, rcp As Object, n As Long, r As Long, typ As Long
+    Dim nm As String, rk As String, rawId As String, adr As String, idents As String, hit As Boolean
+    idents = mQ(qi).Idents
+    ids = Split(Mid$(idents, 2, Len(idents) - 2), "|")
+    readAll = (InStr(idents, "|" & IDENT_ALL & "|") > 0)
+    pending = readAll
+    For k = LBound(ids) To UBound(ids)
+        dk = IdentKey(ids(k))
+        If Len(dk) > 0 Then
+            If Not mKeyAddr.Exists(dk) Then
+                If Left$(ids(k), 2) = "R:" Then
+                    pending = True
+                ElseIf Not mExistName.Exists(dk) Then
+                    pending = True
+                End If
+            End If
+        End If
+    Next k
+    If pending And mOpened >= mMaxOpen Then
+        mOpenSkipped = mOpenSkipped + 1
+        pending = False
+    End If
+    If Not pending Then
+        ' Noms resolus (ou devenus inutiles) sans ouvrir le mail.
+        For k = LBound(ids) To UBound(ids)
+            dk = IdentKey(ids(k))
+            If Len(dk) > 0 Then
+                If mKeyAddr.Exists(dk) Then
+                    NotePerson mKeyAddr(dk), "", mQ(qi).Dt, mQ(qi).Flag, mQ(qi).Eid, mQ(qi).StoreIdx, _
+                               mQ(qi).Subj, mQ(qi).Folder, False, False
+                End If
+            End If
+        Next k
+        Exit Sub
+    End If
+
+    Err.Clear
+    Set itm = Application.Session.GetItemFromID(mQ(qi).Eid, mStoreIds(mQ(qi).StoreIdx))
+    mOpened = mOpened + 1
+    If Err.Number <> 0 Or itm Is Nothing Then
+        Err.Clear
+        Exit Sub
+    End If
+    Set rcps = itm.Recipients
+    n = 0
+    n = rcps.Count
+    For r = 1 To n
+        Set rcp = Nothing
+        Set rcp = rcps.Item(r)
+        If Not rcp Is Nothing Then
+            typ = 0
+            typ = rcp.Type
+            If typ <> RCP_BCC Or mQ(qi).Flag = FLAG_TO Then
+                nm = modContactCommon.SafeStr(rcp.Name)
+                rk = NameKeyCached(CleanDisplay(nm, ""))
+                rawId = RawIdent(nm)
+                hit = readAll
+                If Not hit And Len(rk) > 0 Then hit = (InStr(idents, "|K:" & rk & "|") > 0)
+                If Not hit And Len(rawId) > 0 Then hit = (InStr(idents, "|" & rawId & "|") > 0)
+                If hit Then
+                    adr = LCase$(Trim$(modSmtp.RecipientSmtp(rcp)))
+                    If InStr(adr, "@") > 0 Then
+                        ' Nom d'un seul mot : adresse memorisee (les noms complets
+                        ' le sont par NotePerson).
+                        If Len(rk) = 0 And Len(rawId) > 0 Then
+                            If Not mKeyAddr.Exists(rawId) Then mKeyAddr.Add rawId, adr
+                        End If
+                        NotePerson adr, nm, mQ(qi).Dt, mQ(qi).Flag, mQ(qi).Eid, mQ(qi).StoreIdx, _
+                                   mQ(qi).Subj, mQ(qi).Folder, False, False
+                    End If
+                End If
+            End If
+        End If
+        Err.Clear
+    Next r
+    ' Noms restes introuvables (adresse illisible) : memorises vides, pour
+    ' ne pas rouvrir un mail a chacune de leurs mentions.
+    For k = LBound(ids) To UBound(ids)
+        dk = IdentKey(ids(k))
+        If Len(dk) > 0 Then
+            If Not mKeyAddr.Exists(dk) Then mKeyAddr.Add dk, ""
+        End If
+    Next k
+    Set rcp = Nothing
+    Set rcps = Nothing
+    Set itm = Nothing
+    Err.Clear
+End Sub
+
+'=============================================================================
+' Noms : "Prenom NOM" d'apres le nom affiche, sinon d'apres l'adresse
+'=============================================================================
+Private Sub FinalizeNames()
+    Dim i As Long, lp As String, f2 As String, l2 As String
+    For i = 1 To mN
+        With mP(i)
+            lp = Left$(.Addr, InStr(.Addr, "@") - 1)
+            .IsRole = IsRoleLocal(lp)
+            If .DispScore > 0 Then SplitName .Disp, .First, .Last
+            If .IsRole And Len(NameKeyCached(.Disp)) = 0 Then
+                ' Adresse de service sans vrai nom : pas de prenom / nom.
+                .First = ""
+                .Last = ""
+            ElseIf Len(.First & .Last) = 0 Then
+                NameFromLocal lp, .First, .Last
+                .NameGuessed = (Len(.First & .Last) > 0)
+            ElseIf Len(.Last) = 0 Then
+                ' Prenom seul ("Jean") : nom pris dans jean.dupont@...
+                NameFromLocal lp, f2, l2
+                If Len(l2) > 0 And modContactCommon.NormKey(f2) = modContactCommon.NormKey(.First) Then
+                    .Last = l2
+                    .NameGuessed = True
+                End If
+            End If
+            .Company = CompanyFromDomain(.Addr)
+        End With
+    Next i
+End Sub
+
+' "DUPONT Jean" / "Jean Dupont" / "Dupont, Jean" -> prenom, NOM (meme regle
+' que "Creer un contact depuis la signature").
+Private Sub SplitName(ByVal dn As String, ByRef firstOut As String, ByRef lastOut As String)
+    Dim s As String, parts() As String, idx As Long, caps As String, lows As String
+    firstOut = ""
+    lastOut = ""
+    s = modContactCommon.CollapseSpaces(Trim$(dn))
+    If Len(s) = 0 Then Exit Sub
+    If InStr(s, ",") > 0 Then
+        lastOut = UCase$(Trim$(Left$(s, InStr(s, ",") - 1)))
+        firstOut = CapWords(Trim$(Mid$(s, InStr(s, ",") + 1)))
+        Exit Sub
+    End If
+    parts = Split(s, " ")
+    If UBound(parts) = 0 Then
+        firstOut = CapWords(parts(0))
+        Exit Sub
+    End If
+    For idx = LBound(parts) To UBound(parts)
+        If IsCapsWord(parts(idx)) Then
+            caps = caps & IIf(Len(caps) > 0, " ", "") & parts(idx)
+        Else
+            lows = lows & IIf(Len(lows) > 0, " ", "") & parts(idx)
+        End If
+    Next idx
+    If Len(caps) > 0 And Len(lows) > 0 Then
+        lastOut = caps
+        firstOut = lows
+    Else
+        firstOut = parts(0)
+        lastOut = Trim$(Mid$(s, Len(parts(0)) + 1))
+    End If
+    firstOut = CapWords(firstOut)
+    lastOut = UCase$(lastOut)
+End Sub
+
+' Mot ecrit en capitales (nom de famille) ; une initiale ("J.") n'en est pas un.
+Private Function IsCapsWord(ByVal w As String) As Boolean
+    If Len(w) < 2 Then Exit Function
+    If Len(w) = 2 And Right$(w, 1) = "." Then Exit Function
+    IsCapsWord = (UCase$(w) = w And LCase$(w) <> w)
+End Function
+
+' "jean.dupont" -> Jean / DUPONT ; "jean-pierre_martin" -> Jean-Pierre /
+' MARTIN ; "jdupont" -> "" / JDUPONT. Chiffres retires.
+Private Sub NameFromLocal(ByVal lp As String, ByRef firstOut As String, ByRef lastOut As String)
+    Dim s As String, k As Long, ch As String, parts() As String
+    firstOut = ""
+    lastOut = ""
+    s = LCase$(lp)
+    If InStr(s, "+") > 0 Then s = Left$(s, InStr(s, "+") - 1)
+    For k = 1 To Len(s)
+        ch = Mid$(s, k, 1)
+        If ch Like "[a-z-]" Then
+            lastOut = lastOut & ch
+        ElseIf ch = "." Or ch = "_" Then
+            lastOut = lastOut & " "
+        End If
+    Next k
+    s = modContactCommon.CollapseSpaces(Trim$(lastOut))
+    lastOut = ""
+    If Len(s) < 2 Then Exit Sub
+    parts = Split(s, " ")
+    If UBound(parts) = 0 Then
+        lastOut = UCase$(parts(0))
+    Else
+        firstOut = CapWords(parts(0))
+        lastOut = UCase$(Trim$(Mid$(s, Len(parts(0)) + 1)))
+    End If
+End Sub
+
+Private Function IsRoleLocal(ByVal lp As String) As Boolean
+    Dim s As String
+    s = LCase$(lp)
+    If InStr(s, "+") > 0 Then s = Left$(s, InStr(s, "+") - 1)
+    IsRoleLocal = (InStr(ROLE_WORDS, "|" & s & "|") > 0)
+End Function
+
+Private Function CapWords(ByVal s As String) As String
+    Dim parts() As String, idx As Long, segs() As String, si As Long
+    s = modContactCommon.CollapseSpaces(Trim$(s))
+    If Len(s) = 0 Then Exit Function
+    parts = Split(s, " ")
+    For idx = LBound(parts) To UBound(parts)
+        segs = Split(parts(idx), "-")
+        For si = LBound(segs) To UBound(segs)
+            If Len(segs(si)) > 0 Then segs(si) = UCase$(Left$(segs(si), 1)) & LCase$(Mid$(segs(si), 2))
+        Next si
+        parts(idx) = Join(segs, "-")
+    Next idx
+    CapWords = Join(parts, " ")
+End Function
+
+' Societe deduite du domaine ("acme-industrie.fr" -> "Acme Industrie") ;
+' messageries grand public : "".
+Private Function CompanyFromDomain(ByVal adr As String) As String
+    Dim p As Long, labels() As String, n As Long, reg As String
+    p = InStr(adr, "@")
+    If p = 0 Then Exit Function
+    labels = Split(LCase$(Mid$(adr, p + 1)), ".")
+    n = UBound(labels)
+    If n < 1 Then Exit Function
+    reg = labels(n - 1)
+    If n >= 2 Then
+        Select Case reg
+            Case "co", "com", "net", "org", "ac", "gouv", "gov", "edu", "ne", "or"
+                reg = labels(n - 2)
+        End Select
+    End If
+    If Len(reg) < 3 Or Len(reg) > 30 Then Exit Function
+    If InStr(GENERIC_DOMAINS, "|" & reg & "|") > 0 Then Exit Function
+    CompanyFromDomain = CapWords(Replace(Replace(reg, "-", " "), "_", " "))
+End Function
+
+'=============================================================================
+' Signatures : dernier mail RECU de la personne
+'=============================================================================
+Private Sub ReadSignatures()
+    On Error Resume Next
+    Dim order() As Long, scores() As Double, n As Long, i As Long, k As Long, itm As Object
+    Dim f As String, l As String, ttl As String, comp As String, mob As String, ph As String, sig As String
+    Dim ok As Boolean
+    ReDim order(1 To mN + 1)
+    ReDim scores(1 To mN + 1)
+    For i = 1 To mN
+        If Len(mP(i).SigEid) > 0 And Not mP(i).IsRole Then
+            ' Ligne du classeur deja renseignee (fonction ou telephone) :
+            ' signature deja lue ou champs remplis a la main, mail non rouvert.
+            If Not OldHasDetails(mP(i).Addr) Then
+                n = n + 1
+                order(n) = i
+                scores(n) = IIf((mP(i).Flags And FLAG_TO) <> 0, 1000000#, 0#) + mP(i).Count
+            End If
+        End If
+    Next i
+    mSigTodo = n
+    If n = 0 Then Exit Sub
+    SortByScoreDesc order, scores, n
+    For k = 1 To n
+        If mSigDone >= mMaxSig Then Exit For
+        If TimeUp() Then
+            mStopped = True
+            Exit For
+        End If
+        i = order(k)
+        Set itm = Nothing
+        Err.Clear
+        Set itm = Application.Session.GetItemFromID(mP(i).SigEid, mStoreIds(mP(i).SigStore))
+        mSigDone = mSigDone + 1
+        If Err.Number = 0 And TypeName(itm) = "MailItem" Then
+            f = "": l = "": ttl = "": comp = "": mob = "": ph = "": sig = ""
+            ok = modContactFromMail.SenderSignatureCard(itm, f, l, ttl, comp, mob, ph, sig, mFirstSig)
+            mFirstSig = False
+            If ok Then
+                If SigBelongs(i, sig, l) Then
+                    If mP(i).NameGuessed And Len(l) > 1 Then
+                        mP(i).First = f
+                        mP(i).Last = l
+                        mP(i).NameGuessed = False
+                    End If
+                    If Len(ttl) > 0 Then mP(i).Title = ttl
+                    If Len(comp) > 0 Then mP(i).Company = comp
+                    If Len(mob) > 0 Then mP(i).Mobile = mob
+                    If Len(ph) > 0 Then mP(i).Phone = ph
+                    mSigUsed = mSigUsed + 1
+                End If
+            End If
+        End If
+        Err.Clear
+        DoEvents
+        MaybeProgress
+    Next k
+    Set itm = Nothing
+End Sub
+
+' La signature est-elle celle de la personne ? Nom de famille connu : il
+' figure dans la signature (mot entier). Nom devine : le nom lu dans la
+' signature figure dans l'adresse (jdupont@ <- "Jean DUPONT").
+Private Function SigBelongs(ByVal i As Long, ByVal sig As String, ByVal sigLast As String) As Boolean
+    Dim hay As String, ln As String, lp As String
+    If Not mP(i).NameGuessed Then
+        ln = modContactCommon.NormKey(mP(i).Last)
+        If Len(ln) < 2 Then Exit Function
+        hay = " " & modContactCommon.NormKey(sig) & " "
+        SigBelongs = (InStr(hay, " " & ln & " ") > 0)
+        Exit Function
+    End If
+    ln = LettersOnly(sigLast)
+    If Len(ln) < 3 Then Exit Function
+    lp = LettersOnly(Left$(mP(i).Addr, InStr(mP(i).Addr, "@") - 1))
+    SigBelongs = (InStr(lp, ln) > 0)
+End Function
+
+Private Function LettersOnly(ByVal s As String) As String
+    Dim k As Long, ch As String, src As String
+    src = LCase$(modContactCommon.StripAccents(s))
+    For k = 1 To Len(src)
+        ch = Mid$(src, k, 1)
+        If ch Like "[a-z]" Then LettersOnly = LettersOnly & ch
+    Next k
+End Function
+
+'=============================================================================
+' Lignes du classeur : analyses cumulees (lignes deja presentes), choix
+' proposes, remarques, fiche du meme nom
+'=============================================================================
+Private Sub ComputeRows()
+    Dim i As Long, rem1 As String, sameName As Boolean, oldSame As Boolean, homo As Object, arr As Variant
+    Dim k As Variant, adr As String, n0 As Long, oldChoice As String, oldDef As String, info() As String
+    On Error Resume Next
+
+    ' 1) Analyses cumulees. Ligne du classeur que cette analyse n'a pas
+    '    revue : reprise, sauf adresse ecartee depuis (fiche creee, "Jamais",
+    '    domaine ignore...). Personne revue : completee par sa ligne.
+    n0 = mN
+    For Each k In mOld.Keys
+        adr = CStr(k)
+        If Not mIdx.Exists(adr) Then
+            If Not mDrop.Exists(adr) Then
+                If DropReason(adr) = 0 Then AddCarried adr, mOld(adr)
+            End If
+        End If
+    Next k
+    mCarried = mN - n0
+    For i = 1 To n0
+        If mOld.Exists(mP(i).Addr) Then MergeOld i, mOld(mP(i).Addr)
+    Next i
+
+    ' 2) Cles de nom et homonymes, sur les noms definitifs.
+    Set homo = NewDict()
+    For i = 1 To mN
+        mP(i).Key = ""
+        If Len(mP(i).First & mP(i).Last) > 0 Then mP(i).Key = NameKeyCached(mP(i).First & " " & mP(i).Last)
+        If Len(mP(i).Key) > 0 Then
+            If homo.Exists(mP(i).Key) Then
+                homo(mP(i).Key) = homo(mP(i).Key) & "|" & i
+            Else
+                homo.Add mP(i).Key, CStr(i)
+            End If
+        End If
+    Next i
+
+    ' 3) Remarques, fiche du meme nom, choix, dossier.
+    For i = 1 To mN
+        With mP(i)
+            rem1 = ""
+            sameName = False
+            .CardEid = ""
+            .CardStore = ""
+            .Keep = Not (mIgnored.Exists(.Addr) Or mSettled.Exists(.Addr))
+            If .Keep Then .Keep = Not DomainIgnored(.Addr)
+            If .IsRole Then rem1 = AddRemark(rem1, A("Adresse g~en~erique (service, pas une personne)"))
+            If .NameGuessed Then rem1 = AddRemark(rem1, A("Nom devin~e d'apr~fs l'adresse"))
+            If Len(.Key) > 0 Then
+                If mExistName.Exists(.Key) Then
+                    sameName = True
+                    info = Split(CStr(mExistName(.Key)), vbTab)
+                    If UBound(info) >= 2 Then
+                        .CardEid = info(1)
+                        .CardStore = info(2)
+                    End If
+                    rem1 = AddRemark(rem1, A("Une fiche porte d~ej~a ce nom : ") & info(0) & _
+                                           IIf(Len(.CardEid) > 0, " - choix Ajouter possible", ""))
+                End If
+                If InStr(homo(.Key), "|") > 0 Then
+                    rem1 = AddRemark(rem1, A("M~xme nom qu'une autre ligne : ") & OtherAddr(homo(.Key), i))
+                End If
+            End If
+            .Choice = DefaultChoice(.Flags, sameName, .IsRole)
+            .Folder = DefaultFolderFor(.SrcStore)
+            ' Ligne deja dans le classeur : ton choix et ton dossier.
+            If mOld.Exists(.Addr) Then
+                arr = mOld(.Addr)
+                oldChoice = OldStr(arr, C_CREATE)
+                oldSame = (InStr(1, OldStr(arr, C_REMARK), A("Une fiche porte d~ej~a ce nom"), vbTextCompare) > 0)
+                oldDef = DefaultChoice(FlagsFromLabel(OldStr(arr, C_EXCHANGE)), oldSame, .IsRole)
+                If StrComp(oldChoice, CHOICE_ADD, vbTextCompare) = 0 Then
+                    If Len(.CardEid) > 0 Then .Choice = CHOICE_ADD
+                ElseIf sameName And Not oldSame Then
+                    ' une fiche de ce nom est apparue depuis : proposition du jour
+                ElseIf StrComp(oldChoice, CHOICE_YES, vbTextCompare) = 0 Then
+                    If oldDef <> CHOICE_YES Then .Choice = CHOICE_YES
+                ElseIf StrComp(oldChoice, CHOICE_NO, vbTextCompare) = 0 Then
+                    If oldDef <> CHOICE_NO Then .Choice = CHOICE_NO
+                End If
+                If Len(OldStr(arr, C_FOLDER)) > 0 Then
+                    If mFldDict.Exists(OldStr(arr, C_FOLDER)) Then .Folder = OldStr(arr, C_FOLDER)
+                End If
+            End If
+            .Remark = rem1
+        End With
+    Next i
+    mComputed = True
+End Sub
+
+' Choix propose : "Oui" si tu as ecrit a la personne, sans fiche du meme nom
+' ni adresse de service ; "Non" sinon.
+Private Function DefaultChoice(ByVal fl As Long, ByVal sameName As Boolean, ByVal isRole As Boolean) As String
+    If (fl And FLAG_TO) <> 0 And Not sameName And Not isRole Then
+        DefaultChoice = CHOICE_YES
+    Else
+        DefaultChoice = CHOICE_NO
+    End If
+End Function
+
+' Ligne du classeur que cette analyse n'a pas revue : reprise telle quelle.
+Private Sub AddCarried(ByVal adr As String, ByRef arr As Variant)
+    Dim i As Long, lp As String
+    i = AddPerson(adr)
+    lp = Left$(adr, InStr(adr, "@") - 1)
+    With mP(i)
+        .Carried = True
+        .First = OldStr(arr, C_FIRST)
+        .Last = OldStr(arr, C_LAST)
+        .Company = OldStr(arr, C_COMPANY)
+        .Title = OldStr(arr, C_TITLE)
+        .Phone = OldStr(arr, C_PHONE)
+        .Mobile = OldStr(arr, C_MOBILE)
+        .Flags = FlagsFromLabel(OldStr(arr, C_EXCHANGE))
+        .Count = OldLong(arr, C_COUNT)
+        .LastDate = OldDateOf(arr, C_LASTDATE)
+        .SrcEid = OldStr(arr, C_EID)
+        .SrcStoreId = OldStr(arr, C_SID)
+        .SrcStore = 0
+        If Len(.SrcStoreId) > 0 Then .SrcStore = StoreIndexOf(.SrcStoreId)
+        .SrcSubject = OldStr(arr, C_SUBJECT)
+        .SrcFolder = OldStr(arr, C_MAILFOLDER)
+        .IsRole = IsRoleLocal(lp)
+        .NameGuessed = OldNameGuessed(arr, lp)
+    End With
+End Sub
+
+' Personne revue par cette analyse ET deja dans le classeur : sa ligne
+' complete ce que l'analyse a trouve.
+Private Sub MergeOld(ByVal i As Long, ByRef arr As Variant)
+    Dim lp As String, oldF As String, oldL As String, v As String, oldDate As Date, oldGuess As Boolean
+    With mP(i)
+        lp = Left$(.Addr, InStr(.Addr, "@") - 1)
+        ' Nom : celui du classeur (tes corrections), sauf s'il n'etait que
+        ' devine d'apres l'adresse et que l'analyse en a trouve un vrai.
+        oldF = OldStr(arr, C_FIRST)
+        oldL = OldStr(arr, C_LAST)
+        If Len(oldF & oldL) > 0 Then
+            oldGuess = OldNameGuessed(arr, lp)
+            If Not oldGuess Or .NameGuessed Or Len(.First & .Last) = 0 Then
+                .First = oldF
+                .Last = oldL
+                .NameGuessed = oldGuess
+            End If
+        End If
+        ' Societe : celle du classeur, sauf si elle ne vient que du nom de
+        ' domaine et que l'analyse a trouve mieux (signature).
+        v = OldStr(arr, C_COMPANY)
+        If Len(v) > 0 Then
+            If Len(.Company) = 0 Or StrComp(v, CompanyFromDomain(.Addr), vbTextCompare) <> 0 Then .Company = v
+        End If
+        v = OldStr(arr, C_TITLE)
+        If Len(v) > 0 Then .Title = v
+        v = OldStr(arr, C_PHONE)
+        If Len(v) > 0 Then .Phone = v
+        v = OldStr(arr, C_MOBILE)
+        If Len(v) > 0 Then .Mobile = v
+        ' Echanges cumules. Mails : ceux deja comptes dans la ligne, plus
+        ' ceux qui sont plus recents qu'elle ; jamais moins que ce que cette
+        ' analyse a compte a elle seule (periode plus longue qu'avant).
+        .Flags = .Flags Or FlagsFromLabel(OldStr(arr, C_EXCHANGE))
+        .Count = MaxL(OldLong(arr, C_COUNT) + .CountAfter, .Count)
+        ' Dernier mail : le plus recent des deux.
+        oldDate = OldDateOf(arr, C_LASTDATE)
+        If oldDate > .LastDate And Len(OldStr(arr, C_EID)) > 0 Then
+            .LastDate = oldDate
+            .SrcEid = OldStr(arr, C_EID)
+            .SrcStoreId = OldStr(arr, C_SID)
+            .SrcStore = 0
+            If Len(.SrcStoreId) > 0 Then .SrcStore = StoreIndexOf(.SrcStoreId)
+            .SrcSubject = OldStr(arr, C_SUBJECT)
+            .SrcFolder = OldStr(arr, C_MAILFOLDER)
+        End If
+    End With
+End Sub
+
+' Le nom de la ligne du classeur est-il encore celui devine d'apres
+' l'adresse (remarque "Nom devine", nom non retouche depuis) ?
+Private Function OldNameGuessed(ByRef arr As Variant, ByVal lp As String) As Boolean
+    Dim gF As String, gL As String
+    If InStr(1, OldStr(arr, C_REMARK), A("Nom devin~e"), vbTextCompare) = 0 Then Exit Function
+    NameFromLocal lp, gF, gL
+    If Len(gF & gL) = 0 Then Exit Function
+    OldNameGuessed = (modContactCommon.NormKey(OldStr(arr, C_FIRST) & " " & OldStr(arr, C_LAST)) = _
+                      modContactCommon.NormKey(gF & " " & gL))
+End Function
+
+' La ligne du classeur de cette adresse porte-t-elle deja fonction ou
+' telephone ?
+Private Function OldHasDetails(ByVal adr As String) As Boolean
+    Dim arr As Variant
+    If Not mOld.Exists(adr) Then Exit Function
+    arr = mOld(adr)
+    OldHasDetails = (Len(OldStr(arr, C_TITLE) & OldStr(arr, C_PHONE) & OldStr(arr, C_MOBILE)) > 0)
+End Function
+
+' Valeurs d'une ligne du classeur (tableau 1 a NCOLS, colonnes C_...).
+Private Function OldStr(ByRef arr As Variant, ByVal c As Long) As String
+    Dim v As Variant
+    v = arr(c)
+    If IsError(v) Or IsEmpty(v) Or IsNull(v) Then Exit Function
+    OldStr = Trim$(modContactCommon.SafeStr(v))
+End Function
+
+Private Function OldLong(ByRef arr As Variant, ByVal c As Long) As Long
+    Dim v As Variant, d As Double
+    On Error Resume Next
+    v = arr(c)
+    If IsError(v) Or IsEmpty(v) Or IsNull(v) Then Exit Function
+    If IsNumeric(v) Then
+        d = CDbl(v)
+        If d >= 1 And d < 2000000000# Then OldLong = CLng(d)
+    End If
+    Err.Clear
+End Function
+
+Private Function OldDateOf(ByRef arr As Variant, ByVal c As Long) As Date
+    Dim v As Variant
+    On Error Resume Next
+    v = arr(c)
+    If IsError(v) Or IsEmpty(v) Or IsNull(v) Then Exit Function
+    If IsDate(v) Then
+        OldDateOf = VDate(v)
+    ElseIf IsNumeric(v) Then
+        OldDateOf = VDate(CDate(CDbl(v)))
+    End If
+    Err.Clear
+End Function
+
+Private Function AddRemark(ByVal cur As String, ByVal s As String) As String
+    If Len(cur) > 0 Then
+        AddRemark = cur & " ; " & s
+    Else
+        AddRemark = s
+    End If
+End Function
+
+' Premiere autre adresse d'un groupe d'homonymes "|i|j|...".
+Private Function OtherAddr(ByVal grp As String, ByVal self As Long) As String
+    Dim parts() As String, k As Long
+    parts = Split(grp, "|")
+    For k = LBound(parts) To UBound(parts)
+        If Len(parts(k)) > 0 Then
+            If CLng(parts(k)) <> self Then
+                OtherAddr = mP(CLng(parts(k))).Addr
+                Exit Function
+            End If
+        End If
+    Next k
+End Function
+
+Private Function ExchangeLabel(ByVal fl As Long) As String
+    If (fl And FLAG_FROM) <> 0 And (fl And FLAG_TO) <> 0 Then
+        ExchangeLabel = A("Envoy~e et re~cu")
+    ElseIf (fl And FLAG_TO) <> 0 Then
+        ExchangeLabel = A("Envoy~e")
+    ElseIf (fl And FLAG_FROM) <> 0 Then
+        ExchangeLabel = A("Re~cu")
+    Else
+        ExchangeLabel = "En copie"
+    End If
+End Function
+
+' Libelle de la colonne Echanges d'une ligne du classeur -> nature de
+' l'echange (0 si le libelle a ete efface ou modifie).
+Private Function FlagsFromLabel(ByVal lbl As String) As Long
+    If StrComp(lbl, A("Envoy~e et re~cu"), vbTextCompare) = 0 Then
+        FlagsFromLabel = FLAG_FROM Or FLAG_TO
+    ElseIf StrComp(lbl, A("Envoy~e"), vbTextCompare) = 0 Then
+        FlagsFromLabel = FLAG_TO
+    ElseIf StrComp(lbl, A("Re~cu"), vbTextCompare) = 0 Then
+        FlagsFromLabel = FLAG_FROM
+    ElseIf StrComp(lbl, "En copie", vbTextCompare) = 0 Then
+        FlagsFromLabel = FLAG_COPY
+    End If
+End Function
+
+' Ordre d'ecriture : "Oui" d'abord, puis "Ajouter", puis nombre de mails,
+' puis date.
+Private Function RowOrder(ByRef nOut As Long) As Long()
+    Dim order() As Long, scores() As Double, i As Long, n As Long
+    ReDim order(1 To mN + 1)
+    ReDim scores(1 To mN + 1)
+    For i = 1 To mN
+        If mP(i).Keep Then
+            n = n + 1
+            order(n) = i
+            scores(n) = IIf(mP(i).Choice = CHOICE_YES, 2E+15, 0#) + IIf(mP(i).Choice = CHOICE_ADD, 1E+15, 0#) + _
+                        CDbl(mP(i).Count) * 1000000# + CDbl(mP(i).LastDate)
+        End If
+    Next i
+    If n > 1 Then SortByScoreDesc order, scores, n
+    nOut = n
+    RowOrder = order
+End Function
+
+' Tri de Shell decroissant sur scores(), order() suit.
+Private Sub SortByScoreDesc(ByRef order() As Long, ByRef scores() As Double, ByVal n As Long)
+    Dim gap As Long, i As Long, j As Long, tmpI As Long, tmpS As Double
+    gap = n \ 2
+    Do While gap > 0
+        For i = gap + 1 To n
+            tmpI = order(i)
+            tmpS = scores(i)
+            j = i
+            Do While j > gap
+                If scores(j - gap) < tmpS Then
+                    order(j) = order(j - gap)
+                    scores(j) = scores(j - gap)
+                    j = j - gap
+                Else
+                    Exit Do
+                End If
+            Loop
+            order(j) = tmpI
+            scores(j) = tmpS
+        Next i
+        gap = gap \ 2
+    Loop
+End Sub
+
+'=============================================================================
+' Classeur : lecture de l'etat (adresses et domaines ignores, lignes deja
+' dans la liste)
+'=============================================================================
+Private Function ReadWorkbookState(ByVal path As String) As Boolean
+    Dim xl As Object, wb As Object, wasOpen As Boolean, createdByUs As Boolean
+    On Error GoTo ErrH
+    If Not modExcelBridge.OpenWorkbook(path, True, xl, wb, wasOpen, createdByUs) Then
+        modUi.Fail T("Impossible d'ouvrir le classeur (Excel occup~e, ou un autre classeur du m~xme nom est ouvert) :", _
+                     "Cannot open the workbook (Excel busy, or another workbook with the same name is open):") & _
+                   vbCrLf & path, UiTitle()
+        modExcelBridge.CloseWorkbook xl, wb, False, createdByUs, False
+        Exit Function
+    End If
+    ReadStateFrom wb
+    modExcelBridge.CloseWorkbook xl, wb, wasOpen, createdByUs, False
+    ReadWorkbookState = True
+    Exit Function
+ErrH:
+    modDebugLog.DError MOD_NAME, "ReadWorkbookState err " & Err.Number & " - " & Err.Description
+    On Error Resume Next
+    modExcelBridge.CloseWorkbook xl, wb, wasOpen, createdByUs, False
+    ReadWorkbookState = True                          ' etat illisible : analyse quand meme
+End Function
+
+Private Sub ReadStateFrom(ByVal wb As Object)
+    On Error Resume Next
+    Dim ws As Object, last As Long, blk As Variant, r As Long, adr As String, hdr As Variant
+    Dim cols(1 To NCOLS) As Long, c As Long, nm As String, choice As String, status As String, maxCol As Long
+
+    mIgnored.RemoveAll
+    mIgnSheet.RemoveAll
+    mIgnDom.RemoveAll
+    mSettled.RemoveAll
+    mOld.RemoveAll
+    Set mNever = New Collection
+    mOldUnread = False
+
+    ' Feuille Ignores, colonne A : adresses, et "@domaine" (domaine entier).
+    Set ws = SheetByName(wb, IgnoredSheetName())
+    If Not ws Is Nothing Then
+        last = modExcelBridge.DataLastRow(ws, 1, 1)
+        If last >= 2 Then
+            blk = Empty
+            blk = modExcelBridge.ReadBlock(ws, 2, 1, last, 1)
+            If IsArray(blk) Then
+                For r = 1 To UBound(blk, 1)
+                    NoteIgnored LCase$(Trim$(modContactCommon.SafeStr(blk(r, 1))))
+                Next r
+            End If
+        End If
+    End If
+
+    ' Feuille Contacts : colonnes relues par nom.
+    Set ws = SheetByName(wb, SH_MAIN)
+    If ws Is Nothing Then Exit Sub
+    hdr = Empty
+    hdr = modExcelBridge.ReadBlock(ws, 1, 1, 1, HEADER_SCAN_COLS)
+    If Not IsArray(hdr) Then Exit Sub
+    For c = 1 To UBound(hdr, 2)
+        nm = Trim$(modContactCommon.SafeStr(hdr(1, c)))
+        For r = 1 To NCOLS
+            If cols(r) = 0 And Len(nm) > 0 Then
+                If StrComp(nm, HeaderName(r), vbTextCompare) = 0 Then
+                    cols(r) = c
+                    If c > maxCol Then maxCol = c
+                End If
+            End If
+        Next r
+    Next c
+    If cols(C_EMAIL) = 0 Or cols(C_CREATE) = 0 Then
+        ' En-tetes modifies a la main : une liste deja remplie ne peut pas
+        ' etre reprise (signalee, et gardee a part avant reecriture).
+        last = 1
+        last = modExcelBridge.DataLastRow(ws, 1, HEADER_SCAN_COLS)
+        mOldUnread = (last >= 2)
+        Exit Sub
+    End If
+    last = modExcelBridge.DataLastRow(ws, 1, maxCol)
+    If last < 2 Then Exit Sub
+    blk = Empty
+    blk = modExcelBridge.ReadBlock(ws, 2, 1, last, maxCol)
+    If Not IsArray(blk) Then Exit Sub
+    For r = 1 To UBound(blk, 1)
+        adr = LCase$(Trim$(modContactCommon.SafeStr(blk(r, cols(C_EMAIL)))))
+        If InStr(adr, "@") > 1 Then
+            status = ""
+            If cols(C_STATUS) > 0 Then status = Trim$(modContactCommon.SafeStr(blk(r, cols(C_STATUS))))
+            choice = Trim$(modContactCommon.SafeStr(blk(r, cols(C_CREATE))))
+            If IsSettledStatus(status) Then
+                ' fiche creee, adresse ajoutee a une fiche, ou deja presente :
+                ' ligne reglee, elle quitte la liste
+                mSettled(adr) = True
+            ElseIf StrComp(choice, CHOICE_NEVER, vbTextCompare) = 0 Then
+                If Not mIgnored.Exists(adr) Then
+                    mIgnored(adr) = True
+                    mNever.Add adr & vbTab & Trim$(CellOf(blk, r, cols(C_FIRST)) & " " & CellOf(blk, r, cols(C_LAST)))
+                End If
+            Else
+                mOld(adr) = OldRow(blk, r, cols)
+            End If
+        End If
+    Next r
+    Err.Clear
+End Sub
+
+' Statut d'une ligne reglee par le classeur : "Cree le ...", "Ajoute a la
+' fiche ...", "Deja dans Outlook : ...".
+Private Function IsSettledStatus(ByVal status As String) As Boolean
+    Dim p As String
+    p = Left$(status, 4)
+    If Len(p) < 4 Then Exit Function
+    IsSettledStatus = (StrComp(p, A("Cr~e~e"), vbTextCompare) = 0 Or _
+                       StrComp(p, A("D~ej~a"), vbTextCompare) = 0 Or _
+                       StrComp(p, "Ajou", vbTextCompare) = 0)
+End Function
+
+' Une ligne de la feuille Contacts, rangee par colonne logique (C_...),
+' valeurs brutes (dates et nombres gardes).
+Private Function OldRow(ByRef blk As Variant, ByVal r As Long, ByRef cols() As Long) As Variant
+    Dim rowv() As Variant, c As Long
+    ReDim rowv(1 To NCOLS)
+    For c = 1 To NCOLS
+        If cols(c) > 0 Then rowv(c) = blk(r, cols(c))
+    Next c
+    OldRow = rowv
+End Function
+
+Private Function CellOf(ByRef blk As Variant, ByVal r As Long, ByVal c As Long) As String
+    If c < 1 Then Exit Function
+    CellOf = Trim$(modContactCommon.SafeStr(blk(r, c)))
+End Function
+
+Private Function HeaderName(ByVal c As Long) As String
+    Select Case c
+        Case C_CREATE:     HeaderName = A("Cr~eer")
+        Case C_FIRST:      HeaderName = A("Pr~enom")
+        Case C_LAST:       HeaderName = "Nom"
+        Case C_EMAIL:      HeaderName = "E-mail"
+        Case C_COMPANY:    HeaderName = A("Soci~et~e")
+        Case C_TITLE:      HeaderName = "Fonction"
+        Case C_PHONE:      HeaderName = A("T~el~ephone")
+        Case C_MOBILE:     HeaderName = "Mobile"
+        Case C_FOLDER:     HeaderName = "Dossier de destination"
+        Case C_EXCHANGE:   HeaderName = A("~Echanges")
+        Case C_COUNT:      HeaderName = "Mails"
+        Case C_LASTDATE:   HeaderName = "Dernier mail"
+        Case C_SUBJECT:    HeaderName = "Objet du dernier mail"
+        Case C_MAILFOLDER: HeaderName = "Dossier du mail"
+        Case C_REMARK:     HeaderName = "Remarque"
+        Case C_STATUS:     HeaderName = "Statut"
+        Case C_EID:        HeaderName = "_EntryID"
+        Case C_SID:        HeaderName = "_StoreID"
+        Case C_CARDEID:    HeaderName = "_FicheID"
+        Case C_CARDSID:    HeaderName = "_FicheStoreID"
+    End Select
+End Function
+
+' Feuille des adresses ecartees ("Ignores", accent decode).
+Private Function IgnoredSheetName() As String
+    IgnoredSheetName = A("Ignor~es")
+End Function
+
+Private Function SheetByName(ByVal wb As Object, ByVal nm As String) As Object
+    On Error Resume Next
+    Dim n As Long, i As Long, ws As Object
+    n = 0
+    n = wb.Worksheets.Count
+    For i = 1 To n
+        Set ws = Nothing
+        Set ws = wb.Worksheets.Item(i)
+        If Not ws Is Nothing Then
+            If StrComp(CStr(ws.Name), nm, vbTextCompare) = 0 Then
+                Set SheetByName = ws
+                Exit Function
+            End If
+        End If
+    Next i
+    Err.Clear
+End Function
+
+Private Function SheetOrNew(ByVal wb As Object, ByVal nm As String) As Object
+    On Error Resume Next
+    Dim ws As Object, n As Long
+    Set ws = SheetByName(wb, nm)
+    If ws Is Nothing Then
+        n = wb.Worksheets.Count
+        Set ws = wb.Worksheets.Add(After:=wb.Worksheets.Item(n))
+        If Not ws Is Nothing Then ws.Name = nm
+    End If
+    Set SheetOrNew = ws
+    Err.Clear
+End Function
+
+'=============================================================================
+' Classeur : ecriture
+'=============================================================================
+Private Sub WriteWorkbook(ByVal path As String)
+    Dim xl As Object, wb As Object, wasOpen As Boolean, createdByUs As Boolean
+    Dim wsMain As Object, wsIgn As Object, wsLst As Object, order() As Long, n As Long, summary As String
+    Dim errNo As Long, errDesc As String
+    On Error GoTo ErrH
+    If Not modExcelBridge.OpenWorkbook(path, False, xl, wb, wasOpen, createdByUs) Then
+        modExcelBridge.CloseWorkbook xl, wb, False, createdByUs, False
+        ComputeRows
+        WriteFallback "Excel"
+        Exit Sub
+    End If
+
+    ' Etat relu (choix faits et lignes reglees pendant l'analyse), puis lignes.
+    ReadStateFrom wb
+    ComputeRows
+    order = RowOrder(n)
+    mCapped = 0
+    If n > mMaxRows Then
+        mCapped = n - mMaxRows
+        n = mMaxRows
+    End If
+
+    Set wsMain = SheetOrNew(wb, SH_MAIN)
+    Set wsIgn = SheetOrNew(wb, IgnoredSheetName())
+    Set wsLst = SheetOrNew(wb, SH_LISTS)
+    If wsMain Is Nothing Or wsIgn Is Nothing Or wsLst Is Nothing Then Err.Raise vbObjectError + 513, , "feuilles"
+
+    If mOldUnread Then KeepUnreadSheet wb, wsMain
+    AppendNever wsIgn
+    WriteLists wb, wsLst
+    If Not WriteMain(wsMain, order, n) Then
+        modExcelBridge.CloseWorkbook xl, wb, wasOpen, createdByUs, False
+        WriteFallback "Excel"
+        Exit Sub
+    End If
+    summary = SummaryLine(n)
+    WriteLastScan wb, wsLst, summary
+    modExcelBridge.SaveWorkbookVisible xl, wb
+    mRowsOut = n
+    modDebugLog.DInfo MOD_NAME, "Classeur ecrit : lignes=" & n & " nouvelles=" & mNewOut & _
+        " dejaDansLaListe=" & mOldOut & " dontNonRevues=" & mCarried & " nonEcrites=" & mCapped
+    If n > 0 Then
+        ShowWorkbook xl, wb, wsMain
+    Else
+        modExcelBridge.CloseWorkbook xl, wb, wasOpen, createdByUs, False
+    End If
+    Set wsMain = Nothing
+    Set wsIgn = Nothing
+    Set wsLst = Nothing
+    Set wb = Nothing
+    Set xl = Nothing
+    Exit Sub
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    On Error Resume Next
+    modDebugLog.DError MOD_NAME, "WriteWorkbook err " & errNo & " - " & errDesc
+    modExcelBridge.CloseWorkbook xl, wb, wasOpen, createdByUs, False
+    WriteFallback "err " & errNo
+End Sub
+
+' En-tetes de la feuille Contacts non reconnus alors qu'elle contient des
+' lignes (modifies a la main) : l'ancienne liste ne peut pas etre reprise.
+' Une copie de la feuille est gardee dans le classeur avant la reecriture.
+Private Sub KeepUnreadSheet(ByVal wb As Object, ByVal ws As Object)
+    On Error Resume Next
+    Dim n As Long, cp As Object
+    n = 0
+    n = wb.Worksheets.Count
+    If n < 1 Then Exit Sub
+    Err.Clear
+    ws.Copy After:=wb.Worksheets.Item(n)
+    If Err.Number = 0 Then
+        Set cp = Nothing
+        Set cp = wb.Worksheets.Item(n + 1)
+        If Not cp Is Nothing Then
+            cp.Name = "Ancienne liste " & Format$(Now, "dd-mm hh") & "h" & Format$(Now, "nn")
+            mOldKept = True
+        End If
+    End If
+    modDebugLog.DError MOD_NAME, "En-tetes de la feuille Contacts non reconnus : ancienne liste " & _
+        IIf(mOldKept, "copiee dans une feuille a part", "NON reprise (copie refusee)")
+    Err.Clear
+End Sub
+
+' Lignes "Jamais" de la feuille Contacts -> feuille Ignores (sauf adresse
+' deja couverte par un domaine ignore).
+Private Sub AppendNever(ByVal ws As Object)
+    On Error Resume Next
+    Dim last As Long, data() As Variant, n As Long, parts() As String, it As Variant
+    If Len(Trim$(modContactCommon.SafeStr(ws.Cells(1, 1).Value))) = 0 Then
+        ws.Range(ws.Cells(1, 1), ws.Cells(1, 3)).Value = Array("E-mail", "Nom", A("Ignor~ee le"))
+        ws.Rows(1).Font.Bold = True
+    End If
+    If mNever.Count = 0 Then Exit Sub
+    ReDim data(1 To mNever.Count, 1 To 3)
+    For Each it In mNever
+        parts = Split(CStr(it), vbTab)
+        If Not mIgnSheet.Exists(parts(0)) And Not DomainIgnored(parts(0)) Then
+            n = n + 1
+            data(n, 1) = parts(0)
+            If UBound(parts) >= 1 Then data(n, 2) = parts(1)
+            data(n, 3) = Date
+            mIgnSheet(parts(0)) = True
+        End If
+    Next it
+    If n = 0 Then Exit Sub
+    last = modExcelBridge.DataLastRow(ws, 1, 3)
+    ws.Range(ws.Cells(last + 1, 3), ws.Cells(last + n, 3)).NumberFormat = "dd/mm/yyyy"
+    ' Tableau plus haut que la plage : Excel n'en ecrit que les n premieres lignes.
+    ws.Range(ws.Cells(last + 1, 1), ws.Cells(last + n, 3)).Value = data
+    Err.Clear
+End Sub
+
+' Feuille masquee _Listes : dossiers de destination, choix, reglages.
+Private Sub WriteLists(ByVal wb As Object, ByVal ws As Object)
+    On Error Resume Next
+    Dim data() As Variant, i As Long, n As Long
+    ws.Cells.ClearContents
+    ws.Range("A1:C1").Value = Array("Dossier", "StoreID", "EntryID")
+    n = mFldN
+    If n > 0 Then
+        ReDim data(1 To n, 1 To 3)
+        For i = 1 To n
+            data(i, 1) = SafeCell(mFldLabel(i))
+            data(i, 2) = mFldStore(i)
+            data(i, 3) = mFldId(i)
+        Next i
+        ws.Range("A:C").NumberFormat = "@"
+        ws.Range(ws.Cells(2, 1), ws.Cells(n + 1, 3)).Value = data
+    End If
+    ws.Range("E1:E5").Value = Column5("Choix", CHOICE_YES, CHOICE_NO, CHOICE_ADD, CHOICE_NEVER)
+    ' Reglages lus par le classeur (colonne H, une ligne par reglage).
+    ws.Range("H:H").NumberFormat = "@"
+    ws.Range("G1:H1").Value = Array(A("Cat~egorie"), mCategory)
+    ws.Range("G2").Value = A("Derni~fre analyse")
+    ws.Range("G3:H3").Value = Array("Journal", IIf(mJournal, "1", "0"))
+    ws.Range("G4:H4").Value = Array("Dossier des rapports", modConfig.MacroVBADir())
+    SetName wb, NAME_FOLDERS, "='" & SH_LISTS & "'!$A$2:$A$" & CStr(IIf(n > 0, n + 1, 2))
+    SetName wb, NAME_CHOICES, "='" & SH_LISTS & "'!$E$2:$E$5"
+    ws.Visible = XL_SHEET_HIDDEN
+    Err.Clear
+End Sub
+
+' Colonne de 5 valeurs (tableau 2D 5 x 1) pour une plage verticale.
+Private Function Column5(ByVal v1 As String, ByVal v2 As String, ByVal v3 As String, _
+                         ByVal v4 As String, ByVal v5 As String) As Variant
+    Dim data(1 To 5, 1 To 1) As Variant
+    data(1, 1) = v1
+    data(2, 1) = v2
+    data(3, 1) = v3
+    data(4, 1) = v4
+    data(5, 1) = v5
+    Column5 = data
+End Function
+
+Private Sub SetName(ByVal wb As Object, ByVal nm As String, ByVal ref As String)
+    On Error Resume Next
+    wb.Names.Item(nm).Delete
+    Err.Clear
+    wb.Names.Add Name:=nm, RefersTo:=ref
+    If Err.Number <> 0 Then modDebugLog.DError MOD_NAME, "Nom " & nm & " refuse (" & Err.Number & ")"
+    Err.Clear
+End Sub
+
+' Feuille Contacts : en-tetes, lignes, listes deroulantes, filtre.
+Private Function WriteMain(ByVal ws As Object, ByRef order() As Long, ByVal n As Long) As Boolean
+    Dim data() As Variant, hdr() As Variant, r As Long, i As Long, c As Long, last As Long
+    Dim tries As Long, e As Long, maxR As Long
+    On Error Resume Next
+    mYesOut = 0
+    mNewOut = 0
+    mOldOut = 0
+    modExcelBridge.ClearSheetFilter ws
+    ws.AutoFilterMode = False
+    Err.Clear
+    ' Derniere ligne de la liste en place : ses lignes en trop ne sont
+    ' effacees qu'APRES l'ecriture (analyses cumulees : une ecriture refusee
+    ' doit laisser la liste precedente intacte).
+    last = modExcelBridge.DataLastRow(ws, 1, NCOLS)
+    ws.Range(ws.Cells(1, 1), ws.Cells(1, NCOLS)).NumberFormat = "@"
+    ws.Range(ws.Columns(C_CREATE), ws.Columns(C_EXCHANGE)).NumberFormat = "@"
+    ws.Columns(C_COUNT).NumberFormat = "0"
+    ws.Columns(C_LASTDATE).NumberFormat = "dd/mm/yyyy"
+    ws.Range(ws.Columns(C_SUBJECT), ws.Columns(C_CARDSID)).NumberFormat = "@"
+    Err.Clear
+
+    ReDim hdr(1 To 1, 1 To NCOLS)
+    For c = 1 To NCOLS
+        hdr(1, c) = HeaderName(c)
+    Next c
+    If n > 0 Then
+        ReDim data(1 To n, 1 To NCOLS)
+        For r = 1 To n
+            i = order(r)
+            data(r, C_CREATE) = mP(i).Choice
+            data(r, C_FIRST) = SafeCell(mP(i).First)
+            data(r, C_LAST) = SafeCell(mP(i).Last)
+            data(r, C_EMAIL) = mP(i).Addr
+            data(r, C_COMPANY) = SafeCell(mP(i).Company)
+            data(r, C_TITLE) = SafeCell(mP(i).Title)
+            data(r, C_PHONE) = mP(i).Phone
+            data(r, C_MOBILE) = mP(i).Mobile
+            data(r, C_FOLDER) = SafeCell(mP(i).Folder)
+            data(r, C_EXCHANGE) = ExchangeLabel(mP(i).Flags)
+            data(r, C_COUNT) = mP(i).Count
+            If mP(i).LastDate > 0 Then data(r, C_LASTDATE) = mP(i).LastDate
+            data(r, C_SUBJECT) = SafeCell(mP(i).SrcSubject)
+            data(r, C_MAILFOLDER) = SafeCell(mP(i).SrcFolder)
+            data(r, C_REMARK) = SafeCell(mP(i).Remark)
+            data(r, C_STATUS) = ""
+            data(r, C_EID) = mP(i).SrcEid
+            If mP(i).SrcStore >= 1 And mP(i).SrcStore <= mStoreCount Then
+                data(r, C_SID) = mStoreIds(mP(i).SrcStore)
+            Else
+                data(r, C_SID) = mP(i).SrcStoreId         ' ligne reprise : boite du mail d'alors
+            End If
+            data(r, C_CARDEID) = mP(i).CardEid
+            data(r, C_CARDSID) = mP(i).CardStore
+            If mP(i).Choice = CHOICE_YES Then mYesOut = mYesOut + 1
+            If mOld.Exists(mP(i).Addr) Then
+                mOldOut = mOldOut + 1
+            Else
+                mNewOut = mNewOut + 1
+            End If
+        Next r
+    End If
+
+    ' Ecriture en bloc ; Excel occupe (cellule en edition) : essais repetes.
+    For tries = 1 To COM_WRITE_TRIES
+        Err.Clear
+        ws.Range(ws.Cells(1, 1), ws.Cells(1, NCOLS)).Value = hdr
+        If Err.Number = 0 And n > 0 Then ws.Range(ws.Cells(2, 1), ws.Cells(n + 1, NCOLS)).Value = data
+        e = Err.Number
+        If e = 0 Then Exit For
+        If Not modExcelBridge.IsRetryableCOMError(e) Then Exit For
+        modExcelBridge.PauseMs 300 * tries
+    Next tries
+    If e <> 0 Then
+        modDebugLog.DError MOD_NAME, "Ecriture de la feuille refusee (err " & e & ")"
+        Exit Function
+    End If
+    If last > n + 1 Then ws.Range(ws.Cells(n + 2, 1), ws.Cells(last, NCOLS)).ClearContents
+    Err.Clear
+
+    ' Listes deroulantes, colonnes techniques masquees, filtre.
+    maxR = n + 1
+    If maxR < 2 Then maxR = 2
+    SetListValidation ws.Range(ws.Cells(2, C_CREATE), ws.Cells(maxR, C_CREATE)), "=" & NAME_CHOICES
+    SetListValidation ws.Range(ws.Cells(2, C_FOLDER), ws.Cells(maxR, C_FOLDER)), "=" & NAME_FOLDERS
+    ws.Columns(C_EID).Hidden = True
+    ws.Columns(C_SID).Hidden = True
+    ws.Columns(C_CARDEID).Hidden = True
+    ws.Columns(C_CARDSID).Hidden = True
+    ws.Range(ws.Cells(1, 1), ws.Cells(maxR, NCOLS)).AutoFilter
+    Err.Clear
+    WriteMain = True
+End Function
+
+Private Sub SetListValidation(ByVal rng As Object, ByVal formula As String)
+    On Error Resume Next
+    rng.Validation.Delete
+    rng.Validation.Add XL_VALIDATE_LIST, XL_VALID_ALERT_STOP, XL_BETWEEN, formula
+    rng.Validation.IgnoreBlank = True
+    rng.Validation.InCellDropdown = True
+    If Err.Number <> 0 Then modDebugLog.DError MOD_NAME, "Liste deroulante refusee (" & Err.Number & ")"
+    Err.Clear
+End Sub
+
+' Un texte commencant par "=" ne doit jamais devenir une formule.
+Private Function SafeCell(ByVal s As String) As String
+    If Left$(s, 1) = "=" Then
+        SafeCell = "'" & s
+    Else
+        SafeCell = s
+    End If
+End Function
+
+Private Sub WriteLastScan(ByVal wb As Object, ByVal wsLst As Object, ByVal summary As String)
+    On Error Resume Next
+    Dim rng As Object
+    wsLst.Range("H2").Value = summary
+    Set rng = Nothing
+    Set rng = wb.Names.Item(NAME_LASTSCAN).RefersToRange
+    If Not rng Is Nothing Then rng.Cells(1, 1).Value = summary
+    Err.Clear
+End Sub
+
+' Texte de la derniere analyse (classeur : francais).
+Private Function SummaryLine(ByVal n As Long) As String
+    SummaryLine = Format$(Now, "dd/mm/yyyy hh:nn") & " - " & PeriodLabel(True) & " - " & mWhereLabel & " - " & _
+                  FmtInt(n) & A(" personne(s), dont ") & FmtInt(mNewOut) & " nouvelle(s) et " & _
+                  FmtInt(mYesOut) & A(" propos~ee(s) ~a la cr~eation - ") & _
+                  FmtInt(mRows) & " mails lus" & IIf(mStopped, A(" - analyse arr~xt~ee au d~elai maximum"), "")
+End Function
+
+' Classeur au premier plan, rendu a l'utilisateur (Excel reste ouvert).
+Private Sub ShowWorkbook(ByVal xl As Object, ByVal wb As Object, ByVal ws As Object)
+    On Error Resume Next
+    xl.ScreenUpdating = True
+    xl.Visible = True
+    wb.Windows(1).Visible = True
+    xl.UserControl = True
+    wb.Activate
+    ws.Activate
+    ws.Range("A2").Select
+    Err.Clear
+    AppActivate CStr(xl.Caption)
+    Err.Clear
+End Sub
+
+' Excel indisponible : liste ecrite en texte (UTF-8, tabulations) dans
+' Sorties ; rien de l'analyse n'est perdu.
+Private Sub WriteFallback(ByVal why As String)
+    On Error Resume Next
+    Dim order() As Long, n As Long, r As Long, i As Long, c As Long, txt As String, path As String
+    If Not mComputed Then ComputeRows
+    order = RowOrder(n)
+    For c = 1 To C_STATUS
+        txt = txt & IIf(c > 1, vbTab, "") & HeaderName(c)
+    Next c
+    txt = txt & vbCrLf
+    For r = 1 To n
+        i = order(r)
+        txt = txt & mP(i).Choice & vbTab & mP(i).First & vbTab & mP(i).Last & vbTab & mP(i).Addr & vbTab & _
+              mP(i).Company & vbTab & mP(i).Title & vbTab & mP(i).Phone & vbTab & mP(i).Mobile & vbTab & _
+              mP(i).Folder & vbTab & ExchangeLabel(mP(i).Flags) & vbTab & mP(i).Count & vbTab & _
+              Format$(mP(i).LastDate, "dd/mm/yyyy") & vbTab & Replace(mP(i).SrcSubject, vbTab, " ") & vbTab & _
+              mP(i).SrcFolder & vbTab & mP(i).Remark & vbTab & vbCrLf
+    Next r
+    path = modConfig.MacroVBADir() & "\NouveauxContacts-" & Format$(Now, "yyyymmdd-hhnnss") & ".txt"
+    modContactCommon.WriteUtf8 path, txt
+    modDebugLog.DError MOD_NAME, "Classeur non ecrit (" & why & ") : liste ecrite dans Sorties"
+    mRowsOut = -1
+    modUi.Fail T("Le classeur n'a pas pu ~xtre ~ecrit (Excel occup~e ou ferm~e pendant l'analyse).", _
+                 "The workbook could not be written (Excel busy or closed during the scan).") & vbCrLf & vbCrLf & _
+               T("La liste est enregistr~ee ici :", "The list is saved here:") & vbCrLf & path, UiTitle()
+    Err.Clear
+End Sub
+
+'=============================================================================
+' Fin : toast de synthese
+'=============================================================================
+Private Sub ShowFinal()
+    Dim msg As String
+    If mRowsOut < 0 Then Exit Sub                     ' repli texte : message deja affiche
+    If mRowsOut = 0 Then
+        modUi.Inform T("Aucun contact ~a examiner : toutes les personnes trouv~ees ont d~ej~a une fiche ou sont ~ecart~ees.", _
+                       "No contact to review: everyone found already has a card or is excluded.") & vbCrLf & vbCrLf & _
+                     FmtInt(mRows) & T(" mails lus, ", " e-mails read, ") & FmtInt(CountDrops(DROP_EXISTING)) & _
+                     T(" adresses d~ej~a dans tes contacts.", " addresses already in your contacts."), UiTitle()
+        Exit Sub
+    End If
+    If mNewOut > 0 Then
+        msg = T("Analyse termin~ee : ", "Scan complete: ") & FmtInt(mNewOut) & _
+              T(" nouveau(x) contact(s) ~a examiner", " new contact(s) to review")
+    Else
+        msg = T("Analyse termin~ee : aucun nouveau contact", "Scan complete: no new contact")
+    End If
+    If mOldOut > 0 Then msg = msg & ", " & FmtInt(mOldOut) & T(" d~ej~a dans la liste", " already in the list")
+    msg = msg & vbLf & FmtInt(mYesOut) & T(" propos~e(s) ~a la cr~eation, ", " suggested for creation, ") & _
+          FmtInt(mRows) & T(" mails lus, ", " e-mails read, ") & FmtDuration(mScanSec)
+    If mStopped Then msg = msg & vbLf & T("Arr~xt~ee au d~elai maximum : r~esultats partiels.", _
+                                         "Stopped at the time limit: partial results.")
+    If mCapped > 0 Then msg = msg & vbLf & FmtInt(mCapped) & T(" ligne(s) non ~ecrite(s) (limite du classeur).", _
+                                                               " row(s) not written (workbook limit).")
+    If mOldKept Then msg = msg & vbLf & T("En-t~xtes modifi~es : l'ancienne liste est gard~ee dans une feuille ~a part.", _
+                                          "Headers were changed: the previous list is kept in a separate sheet.")
+    modUi.Toast msg, uiSuccess, True
+End Sub
+
+Private Function CountDrops(ByVal reason As Long) As Long
+    Dim k As Variant
+    For Each k In mDrop.Keys
+        If mDrop(k) = reason Then CountDrops = CountDrops + 1
+    Next k
+End Function
+
+'=============================================================================
+' Avancement : toasts (Outlook n'a pas de barre d'etat pilotable)
+'=============================================================================
+Private Sub MaybeProgress()
+    Dim pct As Long, msg As String
+    If mProgressSec <= 0 Then Exit Sub
+    If modCommon.ElapsedMs(mLastToast) < mProgressSec * 1000# Then Exit Sub
+    mLastToast = modCommon.TickMs()
+    Select Case mPhase
+        Case 1
+            If mTotFolders > 0 Then pct = CLng((mCurFolder * 100#) / mTotFolders)
+            msg = T("Analyse des mails : ", "Scanning e-mails: ") & pct & " %" & vbLf & _
+                  FmtInt(mCurFolder) & " / " & FmtInt(mTotFolders) & T(" dossiers, ", " folders, ") & _
+                  FmtInt(mRows) & T(" mails, ", " e-mails, ") & FmtInt(mN) & T(" personnes", " people")
+        Case 2
+            msg = T("Recherche des adresses manquantes", "Looking up missing addresses") & vbLf & _
+                  FmtInt(mQDone) & " / " & FmtInt(mQN) & T(" mails", " e-mails")
+        Case 3
+            msg = T("Lecture des signatures", "Reading signatures") & vbLf & _
+                  FmtInt(mSigDone) & " / " & FmtInt(MinL(mSigTodo, mMaxSig))
+        Case Else
+            msg = T("Lecture des contacts existants", "Reading existing contacts") & vbLf & _
+                  FmtInt(mCards) & T(" fiches", " cards")
+    End Select
+    modUi.Toast msg, uiInfo, True
+End Sub
+
+Private Function TimeUp() As Boolean
+    If mMaxMinutes <= 0 Then Exit Function
+    TimeUp = (modCommon.ElapsedMs(mT0) > mMaxMinutes * 60000#)
+End Function
+
+'=============================================================================
+' Petits outils
+'=============================================================================
+Private Function VStr(ByVal x As Variant) As String
+    On Error Resume Next
+    If IsNull(x) Or IsEmpty(x) Or IsArray(x) Or IsError(x) Then Exit Function
+    VStr = CStr(x)
+End Function
+
+Private Function VDate(ByVal x As Variant) As Date
+    On Error Resume Next
+    Dim d As Date
+    If IsDate(x) Then
+        d = CDate(x)
+        If d > #1/1/4000# Or d < #1/1/1990# Then d = 0     ' "aucune date" d'Outlook (4501) ou aberrante
+    End If
+    VDate = d
+End Function
+
+Private Function MaxL(ByVal x As Long, ByVal y As Long) As Long
+    If x > y Then
+        MaxL = x
+    Else
+        MaxL = y
+    End If
+End Function
+
+Private Function MinL(ByVal x As Long, ByVal y As Long) As Long
+    If x < y Then MinL = x Else MinL = y
+End Function
+
+' Entier avec espace des milliers (le separateur du poste peut etre une
+' espace fine, que MsgBox afficherait "?").
+Private Function FmtInt(ByVal n As Long) As String
+    Dim s As String, res As String, k As Long, c As Long
+    s = CStr(Abs(n))
+    For k = Len(s) To 1 Step -1
+        res = Mid$(s, k, 1) & res
+        c = c + 1
+        If (c Mod 3) = 0 And k > 1 Then res = " " & res
+    Next k
+    If n < 0 Then res = "-" & res
+    FmtInt = res
+End Function
+
+Private Function FmtDuration(ByVal sec As Double) As String
+    Dim s As Long
+    s = CLng(sec)
+    If s < 60 Then
+        FmtDuration = s & " s"
+    Else
+        FmtDuration = (s \ 60) & " min " & Format$(s Mod 60, "00") & " s"
+    End If
+End Function
+
+Private Function Shorten(ByVal s As String, ByVal n As Long) As String
+    If Len(s) > n Then
+        Shorten = Left$(s, n - 3) & "..."
+    Else
+        Shorten = s
+    End If
+End Function
+
+Private Function UiTitle() As String
+    UiTitle = T("Contacts ~a cr~eer depuis les mails", "New contacts from e-mails")
+End Function

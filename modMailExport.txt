@@ -1,0 +1,1721 @@
+Option Explicit
+
+'=============================================================================
+' modMailExport v4.0
+' Purpose (EN): exports mails (the selection, the displayed folder with or
+'   without its subfolders, one day, or a date range) as native Outlook
+'   files (MSG), PDF and/or Word, with or without attachments, plus an Excel
+'   summary with one linked row per mail. READ-ONLY: nothing is modified in
+'   the mailbox.
+'
+' Exporte des mails (la selection, le dossier affiche avec ou sans ses
+' sous-dossiers, une journee ou une periode) en MSG, PDF et/ou Word, avec ou
+' sans pieces jointes, plus un sommaire Excel (une ligne par mail, avec un
+' lien vers le fichier). LECTURE SEULE : rien n'est modifie dans la boite.
+'
+' Point d'entree (bouton ruban, nom inchange) : ExportSelectedMails
+'
+' PARCOURS : trois questions, chacune avec le choix precedent propose.
+'   1. Quoi (ParseScope) :
+'        S  = la selection
+'        D  = le dossier affiche           (F si Language=EN)
+'        D+ = ce dossier et ses sous-dossiers
+'        J  = les mails du jour, dans le dossier affiche (T si Language=EN ;
+'             J+ avec les sous-dossiers ; J 15/12/2026 = ce jour-la)
+'      Dates facultatives apres la lettre, bornes INCLUSES :
+'        D 01/11/2026 30/11/2026   entre deux dates
+'        D 01/11/2026              depuis cette date
+'        D au 30/11/2026           jusqu'a cette date
+'      Plusieurs mails selectionnes : S est propose d'office.
+'   2. Forme (AskFormat) : MSG, PDF, Word, PDF et Word ; avec ou sans PJ.
+'   3. Bilan (nombre, duree estimee) et destination : [Exporter]
+'      [Autre dossier] [Annuler].
+'
+' SORTIE
+'   - un seul mail : fichier(s) poses directement dans la destination ;
+'   - plusieurs : un nouveau dossier "Export AAAA-MM-JJ HHMM - <nom>" avec
+'     les mails (du plus ancien au plus recent pour un dossier), les
+'     sous-dossiers Outlook en sous-dossiers, et le sommaire Excel.
+'   - noms : 001_AAAA-MM-JJ_HHMM - Objet.ext ; pieces jointes juste a cote :
+'     001_PJ_<nom du fichier>. Un fichier existant n'est jamais ecrase.
+'   - chemin trop long pour Windows : le nom est raccourci ; un sous-dossier
+'     trop profond verse ses mails dans le dossier du dessus (le sommaire
+'     donne toujours le dossier Outlook d'origine).
+'
+' FORMATS
+'   - MSG avec PJ : MailItem.SaveAs, copie fidele, sans Word.
+'   - MSG sans PJ : le mail est enregistre dans %TEMP%, la COPIE est rouverte
+'     (OpenSharedItem), ses pieces jointes retirees, puis elle est
+'     enregistree a destination. Le mail de la boite n'est jamais touche.
+'     Copie dont une PJ n'a pas pu etre retiree : non livree, comptee en
+'     echec.
+'   - PDF / Word : Outlook n'a pas d'API native ; Word ouvre le HTML du mail.
+'     La mise en forme complexe et les images inserees dans le texte peuvent
+'     manquer. L'en-tete donne De, A, Cc, Date, Objet, Pieces jointes.
+'   - Pieces jointes = ce qu'on voit dans le mail : images masquees ou
+'     inserees dans le texte (cid:) exclues ; un lien cloud est cite au
+'     sommaire, pas telecharge.
+'
+' PERIMETRE : mails (IPM.Note*), rapports de non-remise (REPORT.*) et
+'   invitations recues (IPM.Schedule.Meeting*). Le reste est compte et
+'   annonce dans le bilan. D+ sur le haut d'une boite : Elements supprimes
+'   exclu. La liste est lue en mode table (Folder.GetTable), puis les mails
+'   sont ouverts un par un par identifiant : jamais des milliers d'elements
+'   ouverts en meme temps.
+'
+' Memoire : registre HKCU, Toolkit\MailExport (LastScope, LastFormat,
+'   LastDest, MsPerMail_<format>). Ecrite apres un export mene au bout.
+'
+' DEPENDANCES : modConfig (T, DesktopPath, LangIsEN), modDebugLog, modCommon
+'   (SanitizeFileName, EscapeHTML, SafeSubject, TickMs, ElapsedMs, SetStatus),
+'   modMsgBoxCustom (Confirm3), modUi (AskTextEx, Inform, Fail, Ask, Toast),
+'   modDefer (BeginHeavy, EndHeavy). Late binding partout ; aucune Declare.
+' (Historique des versions -> CHANGELOG.)
+'=============================================================================
+
+Private Const MOD_NAME As String = "MailExport"
+Private Const MOD_VERSION As String = "v4.0 - 2026-12-27"
+
+' Fichiers temporaires (dans %TEMP%), purges en fin d'export
+Private Const TMP_PREFIX As String = "exportmail_"
+
+' Word (late binding : valeurs en dur)
+Private Const WD_FORMAT_DOCX     As Long = 12   ' wdFormatXMLDocument
+Private Const WD_EXPORT_PDF      As Long = 17   ' wdExportFormatPDF
+Private Const WD_EXPORT_OPT_DOC  As Long = 0    ' wdExportOptimizeForPrint
+
+' Outlook
+Private Const SAVE_MSG_UNICODE As Long = 9      ' olMSGUnicode
+Private Const CLOSE_DISCARD As Long = 1         ' olDiscard
+Private Const FLD_DELETED As Long = 3           ' olFolderDeletedItems
+Private Const ATT_BY_VALUE As Long = 1          ' olByValue
+Private Const ATT_EMBEDDED As Long = 5          ' olEmbeddeditem
+Private Const ATT_WEB_REF As Long = 7           ' lien cloud
+Private Const PR_ATTACH_METHOD As String = "http://schemas.microsoft.com/mapi/proptag/0x37050003"
+Private Const PR_ATTACH_CONTENT_ID As String = "http://schemas.microsoft.com/mapi/proptag/0x3712001F"
+Private Const PR_ATTACH_HIDDEN As String = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"
+
+' Nature d'une piece jointe
+Private Const AK_INLINE As Long = 0             ' masquee / image du texte
+Private Const AK_FILE As Long = 1               ' vrai fichier
+Private Const AK_LINK As Long = 2               ' lien cloud ou objet lie
+
+' Perimetres
+Private Const KIND_SEL As String = "S"
+Private Const KIND_FOLDER As String = "D"
+
+' Longueurs (limite Windows : 260 ; Excel : 218)
+Private Const MAX_PATH_LEN As Long = 245
+Private Const MAX_DEST_LEN As Long = 130
+Private Const MAX_DIR_LEN As Long = 185
+Private Const MAX_NAME_LEN As Long = 100
+Private Const MAX_SEG_LEN As Long = 40
+Private Const MAX_DEPTH As Long = 40
+Private Const CELL_MAX As Long = 1000
+
+' Memoire des derniers choix (HKCU)
+Private Const REG_APP As String = "Toolkit"
+Private Const REG_SECTION As String = "MailExport"
+
+' Colonnes des feuilles du sommaire
+Private Const SUM_COLS As Long = 10
+Private Const ATT_COLS As Long = 5
+
+' Mails a exporter (identifiants seulement, jamais les objets)
+Private mEid() As String
+Private mSid() As String
+Private mDir() As String
+Private mSrc() As String
+Private mCount As Long
+Private mIgnored As Long
+Private mUnread As Long                         ' dossiers illisibles
+
+' Lignes du sommaire
+Private mRows As Collection
+Private mAttRows As Collection
+
+Private mBusy As Boolean
+
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'=============================================================================
+' ExportSelectedMails  (PUBLIC - bouton ruban, API STABLE)
+'=============================================================================
+Public Sub ExportSelectedMails()
+    Dim expl As Object, fld As Object, sel As Collection
+    Dim kind As String, answer As String, destDir As String
+    Dim dFrom As Date, dTo As Date
+    Dim withSubs As Boolean, heavyOn As Boolean
+    Dim fmt As Long, errNo As Long, errDesc As String
+
+    If mBusy Then
+        modUi.Inform T("Un export est d~ej~a en cours.", "An export is already running."), _
+                     UiTitle(), vbExclamation
+        Exit Sub
+    End If
+    On Error GoTo ErrH
+
+    ' La selection est figee AVANT toute fenetre (Explorer.Selection est vivant).
+    Set expl = Application.ActiveExplorer
+    If expl Is Nothing Then
+        modUi.Inform T("Ouvrez d'abord la fen~xtre principale d'Outlook.", _
+                       "Open the main Outlook window first."), UiTitle(), vbExclamation
+        Exit Sub
+    End If
+    mBusy = True
+    Set sel = GetSelectedItems(expl)
+    Set fld = DisplayedMailFolder(expl)
+    If sel.Count = 0 And fld Is Nothing Then
+        modUi.Inform T("Affichez un dossier de mails, ou s~electionnez des mails, puis relancez l'export.", _
+                       "Display a mail folder, or select mails, then run the export again."), _
+                     UiTitle(), vbExclamation
+        GoTo CleanUp
+    End If
+
+    ' --- 1. Quoi ? ---
+    If Not AskScope(sel, fld, kind, withSubs, dFrom, dTo, answer) Then GoTo CleanUp
+
+    modDefer.BeginHeavy
+    heavyOn = True
+    ResetState
+    If kind = KIND_SEL Then
+        CollectSelection sel, dFrom, dTo
+    Else
+        CollectFolder fld, "", withSubs, dFrom, dTo, DeletedItemsID(fld), 1
+    End If
+    modDefer.EndHeavy
+    heavyOn = False
+    Set sel = Nothing
+
+    If mCount = 0 Then
+        modUi.Inform T("Aucun mail ~a exporter pour ce choix.", "No mail to export for this choice.") & _
+                     vbCrLf & ScopeLabel(kind, fld, withSubs, dFrom, dTo) & NotesText(), _
+                     UiTitle(), vbExclamation
+        GoTo CleanUp
+    End If
+
+    ' --- 2. Sous quelle forme ? ---
+    fmt = AskFormat()
+    If fmt = 0 Then GoTo CleanUp
+
+    ' --- 3. Bilan et destination ---
+    destDir = AskDestination(ScopeLabel(kind, fld, withSubs, dFrom, dTo), fmt)
+    If Len(destDir) = 0 Then GoTo CleanUp
+
+    ' --- 4. Export ---
+    modDefer.BeginHeavy
+    heavyOn = True
+    RunExport destDir, fmt, ScopeName(kind, fld), answer
+    modDefer.EndHeavy
+    heavyOn = False
+
+CleanUp:
+    On Error Resume Next
+    ResetState
+    mBusy = False
+    Exit Sub
+
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    Resume CleanFail
+CleanFail:
+    On Error Resume Next
+    If heavyOn Then modDefer.EndHeavy
+    ResetState
+    mBusy = False
+    modDebugLog.DError MOD_NAME, "ExportSelectedMails err " & errNo & " - " & errDesc
+    modUi.Fail T("Erreur pendant l'export : ", "Error during export: ") & errDesc, UiTitle()
+End Sub
+
+Private Function UiTitle() As String
+    UiTitle = T("Exporter des mails", "Export mails")
+End Function
+
+Private Sub ResetState()
+    ReDim mEid(1 To 500)
+    ReDim mSid(1 To 500)
+    ReDim mDir(1 To 500)
+    ReDim mSrc(1 To 500)
+    mCount = 0
+    mIgnored = 0
+    mUnread = 0
+    Set mRows = New Collection
+    Set mAttRows = New Collection
+End Sub
+
+'=============================================================================
+' === QUESTION 1 : QUOI =======================================================
+'=============================================================================
+Private Function AskScope(ByVal sel As Collection, ByVal fld As Object, _
+                          ByRef kind As String, ByRef withSubs As Boolean, _
+                          ByRef dFrom As Date, ByRef dTo As Date, _
+                          ByRef answer As String) As Boolean
+    Dim prompt As String, defVal As String, why As String
+    Dim keyF As String, keyJ As String
+    Dim cancelled As Boolean
+
+    AskScope = False
+    keyF = T("D", "F")
+    keyJ = T("J", "T")
+
+    prompt = T("Exporter quoi ?", "Export what?") & vbCrLf & vbCrLf
+    If sel.Count > 0 Then
+        prompt = prompt & "S - " & T("La s~election : ", "The selection: ") & sel.Count & vbCrLf
+    End If
+    If Not fld Is Nothing Then
+        prompt = prompt & _
+            keyF & " - " & T("Le dossier affich~e : ", "The displayed folder: ") & _
+                Left$(FolderName(fld), 60) & vbCrLf & _
+            keyF & "+ - " & T("Ce dossier et ses sous-dossiers", "This folder and its subfolders") & vbCrLf & _
+            keyJ & " - " & T("Les mails du jour, dans ce dossier (J+ : et ses sous-dossiers)", _
+                             "Today's mails in this folder (T+: and its subfolders)") & vbCrLf
+    End If
+    prompt = prompt & vbCrLf & _
+        T("Dates facultatives, apr~fs la lettre :", "Optional dates, after the letter (dd/mm/yyyy):") & vbCrLf & _
+        keyF & " 01/11/2026 30/11/2026 = " & T("entre ces dates (incluses)", "between these dates (included)") & vbCrLf & _
+        keyF & " 01/11/2026 = " & T("depuis cette date", "from this date on") & vbCrLf & _
+        keyF & T(" au", " to") & " 30/11/2026 = " & T("jusqu'~a cette date", "up to this date")
+
+    ' Proposition : S si plusieurs mails sont selectionnes, sinon le choix
+    ' precedent, sinon ce qui est possible.
+    defVal = RegGet("LastScope")
+    ' (choix memorise dans l'autre langue ou abime : ecarte)
+    If Not ParseScope(defVal, modConfig.LangIsEN(), Date, kind, withSubs, dFrom, dTo) Then defVal = KIND_SEL
+    If sel.Count > 1 Then defVal = KIND_SEL
+    If sel.Count = 0 And UCase$(Left$(defVal, 1)) = KIND_SEL Then defVal = keyF
+    If fld Is Nothing Then defVal = KIND_SEL
+
+    Do
+        answer = Trim$(modUi.AskTextEx(prompt, UiTitle(), cancelled, defVal))
+        If cancelled Or Len(answer) = 0 Then Exit Function
+        why = ""
+        If Not ParseScope(answer, modConfig.LangIsEN(), Date, kind, withSubs, dFrom, dTo) Then
+            why = T("Choix ou date non reconnu.", "Choice or date not recognised.")
+        ElseIf kind = KIND_SEL And sel.Count = 0 Then
+            why = T("Aucun mail n'est s~electionn~e.", "No mail is selected.")
+        ElseIf kind = KIND_FOLDER And fld Is Nothing Then
+            why = T("Le dossier affich~e n'est pas un dossier de mails.", _
+                    "The displayed folder is not a mail folder.")
+        End If
+        If Len(why) = 0 Then
+            AskScope = True
+            Exit Function
+        End If
+        modUi.Inform why, UiTitle(), vbExclamation
+        defVal = answer
+    Loop
+End Function
+
+'=============================================================================
+' ParseScope (publique : testable seule). Traduit la reponse a la question 1.
+'   kind = "S" ou "D" ; dFrom / dTo = 0 si pas de borne ; dTo = jour INCLUS.
+' False = reponse incomprise (rien n'est devine).
+'=============================================================================
+Public Function ParseScope(ByVal answer As String, ByVal isEN As Boolean, _
+                           ByVal today As Date, ByRef kind As String, _
+                           ByRef withSubs As Boolean, ByRef dFrom As Date, _
+                           ByRef dTo As Date) As Boolean
+    Dim s As String, letter As String, tok As String
+    Dim parts() As String
+    Dim i As Long, nDates As Long
+    Dim isDay As Boolean, upTo As Boolean
+    Dim d As Date, d1 As Date, d2 As Date
+
+    ParseScope = False
+    kind = ""
+    withSubs = False
+    dFrom = 0
+    dTo = 0
+
+    s = UCase$(Trim$(answer))
+    If Len(s) = 0 Then Exit Function
+    letter = Left$(s, 1)
+    s = LTrim$(Mid$(s, 2))
+    If Left$(s, 1) = "+" Then
+        withSubs = True
+        s = Mid$(s, 2)
+    End If
+
+    If letter = "S" Then
+        If withSubs Then Exit Function
+        kind = KIND_SEL
+    ElseIf letter = IIf(isEN, "F", "D") Then
+        kind = KIND_FOLDER
+    ElseIf letter = IIf(isEN, "T", "J") Then
+        kind = KIND_FOLDER
+        isDay = True
+    Else
+        Exit Function
+    End If
+
+    ' "01/11/2026-30/11/2026" : le tiret separe deux dates ecrites avec "/"
+    If InStr(1, s, "/") > 0 Then s = Replace(s, "-", " ")
+    parts = Split(s, " ")
+    For i = LBound(parts) To UBound(parts)
+        tok = parts(i)
+        If Len(tok) > 0 Then
+            Select Case tok
+                Case "DU", "DE", "FROM", "DEPUIS", "ET", "AND"
+                    ' mots de liaison sans effet
+                Case "AU", "TO", "UNTIL"
+                    If nDates = 0 Then upTo = True
+                Case Else
+                    If Not ParseDay(tok, today, d) Then Exit Function
+                    nDates = nDates + 1
+                    If nDates = 1 Then
+                        d1 = d
+                    ElseIf nDates = 2 Then
+                        d2 = d
+                    Else
+                        Exit Function
+                    End If
+            End Select
+        End If
+    Next i
+    If upTo And nDates <> 1 Then Exit Function
+
+    If nDates = 2 Then
+        If d1 <= d2 Then
+            dFrom = d1
+            dTo = d2
+        Else
+            dFrom = d2
+            dTo = d1
+        End If
+    ElseIf isDay Then
+        If upTo Then Exit Function
+        If nDates = 0 Then d1 = today
+        dFrom = d1
+        dTo = d1
+    ElseIf nDates = 1 Then
+        If upTo Then
+            dTo = d1
+        Else
+            dFrom = d1
+        End If
+    End If
+    ParseScope = True
+End Function
+
+' Une date : jj/mm/aaaa, jj/mm/aa, jj/mm (annee en cours) ou aaaa-mm-jj ;
+' separateurs "/", "-" ou ".". Lue a la main : CDate depend du poste et
+' inverse jour et mois sans prevenir.
+Private Function ParseDay(ByVal tok As String, ByVal today As Date, ByRef d As Date) As Boolean
+    Dim p() As String
+    Dim i As Long, k As Long, y As Long, m As Long, j As Long
+
+    ParseDay = False
+    p = Split(Replace(Replace(tok, "-", "/"), ".", "/"), "/")
+    If UBound(p) < 1 Or UBound(p) > 2 Then Exit Function
+    For i = 0 To UBound(p)
+        If Len(p(i)) = 0 Or Len(p(i)) > 4 Then Exit Function
+        For k = 1 To Len(p(i))
+            If InStr(1, "0123456789", Mid$(p(i), k, 1)) = 0 Then Exit Function
+        Next k
+    Next i
+
+    If UBound(p) = 1 Then
+        j = CLng(p(0))
+        m = CLng(p(1))
+        y = Year(today)
+    ElseIf Len(p(0)) = 4 Then
+        y = CLng(p(0))
+        m = CLng(p(1))
+        j = CLng(p(2))
+    Else
+        j = CLng(p(0))
+        m = CLng(p(1))
+        y = CLng(p(2))
+        If Len(p(2)) <= 2 Then y = y + 2000
+    End If
+    If y < 1980 Or y > 2100 Or m < 1 Or m > 12 Or j < 1 Or j > 31 Then Exit Function
+    d = DateSerial(y, m, j)
+    ParseDay = (Day(d) = j)                      ' refuse le 31/02
+End Function
+
+' Mails selectionnes, references figees. Les autres elements sont ignores.
+Private Function GetSelectedItems(ByVal expl As Object) As Collection
+    Dim col As Collection, live As Object, itm As Object
+    Dim i As Long, n As Long
+
+    Set col = New Collection
+    On Error Resume Next
+    Set live = expl.Selection
+    n = 0
+    n = live.Count
+    For i = 1 To n
+        Set itm = Nothing
+        Set itm = live.Item(i)
+        If Not itm Is Nothing Then
+            If IsExportableItem(itm) Then col.Add itm
+        End If
+    Next i
+    Set GetSelectedItems = col
+End Function
+
+' Mail (43), rapport de non-remise (46), invitations et reponses (53 a 57).
+Private Function IsExportableItem(ByVal itm As Object) As Boolean
+    Dim c As Long
+    On Error Resume Next
+    c = 0
+    c = itm.Class
+    IsExportableItem = (c = 43 Or c = 46 Or (c >= 53 And c <= 57))
+End Function
+
+Private Function IsExportableClass(ByVal msgClass As String) As Boolean
+    Dim s As String
+    s = UCase$(msgClass)
+    IsExportableClass = (s = "IPM.NOTE" Or Left$(s, 9) = "IPM.NOTE." Or _
+                         Left$(s, 7) = "REPORT." Or _
+                         Left$(s, 20) = "IPM.SCHEDULE.MEETING")
+End Function
+
+' Dossier affiche, s'il contient des mails (sinon Nothing).
+Private Function DisplayedMailFolder(ByVal expl As Object) As Object
+    Dim fld As Object, itemType As Long
+    On Error Resume Next
+    Set DisplayedMailFolder = Nothing
+    Set fld = expl.CurrentFolder
+    If fld Is Nothing Then Exit Function
+    itemType = -1
+    itemType = fld.DefaultItemType
+    If itemType = 0 Then Set DisplayedMailFolder = fld
+End Function
+
+Private Function FolderName(ByVal fld As Object) As String
+    On Error Resume Next
+    FolderName = ""
+    FolderName = CStr(fld.Name)
+End Function
+
+Private Function ScopeName(ByVal kind As String, ByVal fld As Object) As String
+    If kind = KIND_SEL Then
+        ScopeName = T("S~election", "Selection")
+    Else
+        ScopeName = FolderName(fld)
+    End If
+End Function
+
+Private Function ScopeLabel(ByVal kind As String, ByVal fld As Object, _
+                            ByVal withSubs As Boolean, ByVal dFrom As Date, _
+                            ByVal dTo As Date) As String
+    Dim res As String
+    res = Left$(ScopeName(kind, fld), 80)
+    If withSubs Then res = res & T(" et ses sous-dossiers", " and its subfolders")
+    If dFrom > 0 And dFrom = dTo Then
+        res = res & T(", le ", ", on ") & DayText(dFrom)
+    ElseIf dFrom > 0 And dTo > 0 Then
+        res = res & T(", du ", ", from ") & DayText(dFrom) & T(" au ", " to ") & DayText(dTo)
+    ElseIf dFrom > 0 Then
+        res = res & T(", depuis le ", ", from ") & DayText(dFrom)
+    ElseIf dTo > 0 Then
+        res = res & T(", jusqu'au ", ", up to ") & DayText(dTo)
+    End If
+    ScopeLabel = res
+End Function
+
+' Ce qui ne sera pas exporte : toujours annonce, jamais passe sous silence.
+Private Function NotesText() As String
+    Dim res As String
+    If mIgnored > 0 Then
+        res = res & vbCrLf & mIgnored & T(" autre(s) ~el~ement(s) ignor~e(s) (ce ne sont pas des mails)", _
+                                          " other item(s) skipped (not mails)")
+    End If
+    If mUnread > 0 Then
+        res = res & vbCrLf & mUnread & T(" dossier(s) illisible(s) : voir le journal", _
+                                         " folder(s) could not be read: see the log")
+    End If
+    NotesText = res
+End Function
+
+'=============================================================================
+' === COLLECTE (identifiants seulement) =======================================
+'=============================================================================
+Private Sub AddMail(ByVal eid As String, ByVal sid As String, _
+                    ByVal relDir As String, ByVal srcPath As String)
+    mCount = mCount + 1
+    If mCount > UBound(mEid) Then
+        ReDim Preserve mEid(1 To mCount + 2000)
+        ReDim Preserve mSid(1 To mCount + 2000)
+        ReDim Preserve mDir(1 To mCount + 2000)
+        ReDim Preserve mSrc(1 To mCount + 2000)
+    End If
+    mEid(mCount) = eid
+    mSid(mCount) = sid
+    mDir(mCount) = relDir
+    mSrc(mCount) = srcPath
+End Sub
+
+Private Function InPeriod(ByVal d As Date, ByVal dFrom As Date, ByVal dTo As Date) As Boolean
+    InPeriod = False
+    If dFrom > 0 Then
+        If d < dFrom Then Exit Function
+    End If
+    If dTo > 0 Then
+        If d >= dTo + 1 Then Exit Function
+    End If
+    InPeriod = True
+End Function
+
+Private Sub CollectSelection(ByVal sel As Collection, ByVal dFrom As Date, ByVal dTo As Date)
+    Dim itm As Object, i As Long
+    Dim eid As String, sid As String, src As String
+
+    For i = 1 To sel.Count
+        Set itm = sel.Item(i)
+        If InPeriod(MailDate(itm), dFrom, dTo) Then
+            eid = ""
+            sid = ""
+            src = ""
+            On Error Resume Next
+            eid = itm.EntryID
+            sid = itm.Parent.StoreID
+            src = itm.Parent.FolderPath
+            On Error GoTo 0
+            If Len(eid) > 0 Then AddMail eid, sid, "", src
+        End If
+    Next i
+End Sub
+
+' Un dossier lu en mode table (aucun mail ouvert), puis ses sous-dossiers.
+' relDir : chemin sur le disque sous le dossier d'export ("" = racine).
+Private Sub CollectFolder(ByVal fld As Object, ByVal relDir As String, _
+                          ByVal withSubs As Boolean, ByVal dFrom As Date, _
+                          ByVal dTo As Date, ByVal delEID As String, _
+                          ByVal depth As Long)
+    Dim subs As Object, child As Object
+    Dim i As Long, nbSubs As Long, itemType As Long
+    Dim eid As String, seg As String
+
+    itemType = 0
+    On Error Resume Next
+    itemType = fld.DefaultItemType
+    On Error GoTo 0
+    If itemType = 0 Then
+        If Not ReadFolderTable(fld, relDir, dFrom, dTo) Then mUnread = mUnread + 1
+    End If
+    If Not withSubs Or depth > MAX_DEPTH Then Exit Sub
+
+    On Error Resume Next
+    Set subs = fld.Folders
+    nbSubs = 0
+    nbSubs = subs.Count
+    On Error GoTo 0
+    For i = 1 To nbSubs
+        Set child = Nothing
+        eid = ""
+        On Error Resume Next
+        Set child = subs.Item(i)
+        eid = child.EntryID
+        On Error GoTo 0
+        If child Is Nothing Then
+            mUnread = mUnread + 1
+        ElseIf Len(delEID) = 0 Or eid <> delEID Then
+            seg = CleanName(FolderName(child), MAX_SEG_LEN)
+            If Len(seg) = 0 Then seg = "_"
+            If Len(relDir) > 0 Then seg = relDir & "\" & seg
+            CollectFolder child, seg, True, dFrom, dTo, delEID, depth + 1
+        End If
+    Next i
+End Sub
+
+Private Function ReadFolderTable(ByVal fld As Object, ByVal relDir As String, _
+                                 ByVal dFrom As Date, ByVal dTo As Date) As Boolean
+    Dim tbl As Object, rw As Object
+    Dim v As Variant
+    Dim b As Long, n As Long
+    Dim sid As String, src As String
+    Dim received As Date
+
+    ReadFolderTable = False
+    On Error GoTo Failed
+    sid = fld.StoreID
+    src = fld.FolderPath
+    Set tbl = fld.GetTable()
+    tbl.Columns.RemoveAll
+    tbl.Columns.Add "EntryID"
+    tbl.Columns.Add "MessageClass"
+    tbl.Columns.Add "ReceivedTime"               ' par nom : heure locale
+    tbl.Columns.Add "CreationTime"
+    On Error Resume Next
+    tbl.Sort "ReceivedTime", False               ' confort : ordre des numeros
+    On Error GoTo Failed
+
+    Do Until tbl.EndOfTable
+        Set rw = Nothing
+        Set rw = tbl.GetNextRow()
+        If rw Is Nothing Then Exit Do
+        v = rw.GetValues()
+        b = LBound(v)
+        If Not IsExportableClass(TextOf(v(b + 1))) Then
+            mIgnored = mIgnored + 1
+        Else
+            received = DateOf(v(b + 2))
+            If received = 0 Then received = DateOf(v(b + 3))
+            If InPeriod(received, dFrom, dTo) Then AddMail TextOf(v(b)), sid, relDir, src
+        End If
+        n = n + 1
+        If (n Mod 500) = 0 Then DoEvents
+    Loop
+    ReadFolderTable = True
+    Exit Function
+Failed:
+    modDebugLog.DError MOD_NAME, "Lecture du dossier '" & FolderName(fld) & "' : err " & _
+        Err.Number & " - " & Err.Description
+End Function
+
+Private Function TextOf(ByVal v As Variant) As String
+    On Error Resume Next
+    TextOf = ""
+    TextOf = CStr(v)
+End Function
+
+' Date utilisable, sinon 0 (Outlook ecrit 4501 pour "pas de date").
+Private Function DateOf(ByVal v As Variant) As Date
+    Dim d As Date
+    On Error Resume Next
+    d = 0
+    d = CDate(v)
+    If Year(d) < 1980 Or Year(d) > 4000 Then d = 0
+    DateOf = d
+End Function
+
+' Date d'un mail : reception, sinon envoi, sinon creation (brouillon).
+Private Function MailDate(ByVal itm As Object) As Date
+    Dim d As Date, v As Variant
+    On Error Resume Next
+    v = Empty
+    v = itm.ReceivedTime
+    d = DateOf(v)
+    If d = 0 Then
+        v = Empty
+        v = itm.SentOn
+        d = DateOf(v)
+    End If
+    If d = 0 Then
+        v = Empty
+        v = itm.CreationTime
+        d = DateOf(v)
+    End If
+    MailDate = d
+End Function
+
+' Identifiant d'Elements supprimes, a exclure d'un export AVEC sous-dossiers.
+' "" si le dossier choisi est lui-meme la corbeille.
+Private Function DeletedItemsID(ByVal fld As Object) As String
+    Dim eid As String, own As String
+    On Error Resume Next
+    eid = fld.Store.GetDefaultFolder(FLD_DELETED).EntryID
+    own = fld.EntryID
+    If eid = own Then eid = ""
+    DeletedItemsID = eid
+End Function
+
+'=============================================================================
+' === QUESTION 2 : FORME ======================================================
+' 1-2 MSG, 3-4 PDF, 5-6 Word, 7-8 PDF et Word ; impair = avec pieces jointes.
+'=============================================================================
+Private Function AskFormat() As Long
+    Dim prompt As String, answer As String, defVal As String
+    Dim cancelled As Boolean, i As Long
+
+    AskFormat = 0
+    prompt = mCount & T(" mail(s). Sous quelle forme ?", " mail(s). In which format?") & vbCrLf & vbCrLf
+    For i = 1 To 8
+        prompt = prompt & i & " - " & FormatLabel(i) & vbCrLf
+    Next i
+    prompt = prompt & vbCrLf & _
+        T("MSG = le mail d'origine, ~a rouvrir dans Outlook. PDF = lisible partout.", _
+          "MSG = the original mail, reopens in Outlook. PDF = readable anywhere.")
+
+    defVal = RegGet("LastFormat")
+    If Len(defVal) <> 1 Or InStr(1, "12345678", defVal) = 0 Then defVal = "1"
+    Do
+        answer = Trim$(modUi.AskTextEx(prompt, UiTitle(), cancelled, defVal))
+        If cancelled Or Len(answer) = 0 Then Exit Function
+        If Len(answer) = 1 And InStr(1, "12345678", answer) > 0 Then
+            AskFormat = CLng(answer)
+            Exit Function
+        End If
+        modUi.Inform T("Tapez un chiffre de 1 ~a 8.", "Type a number from 1 to 8."), _
+                     UiTitle(), vbExclamation
+    Loop
+End Function
+
+Private Function FormatLabel(ByVal fmt As Long) As String
+    Dim res As String
+    Select Case (fmt + 1) \ 2
+        Case 1: res = "MSG"
+        Case 2: res = "PDF"
+        Case 3: res = "Word"
+        Case Else: res = T("PDF et Word", "PDF and Word")
+    End Select
+    If WantsAtt(fmt) Then
+        FormatLabel = res & T(", avec pi~fces jointes", ", with attachments")
+    Else
+        FormatLabel = res & T(", sans pi~fces jointes", ", without attachments")
+    End If
+End Function
+
+Private Function WantsAtt(ByVal fmt As Long) As Boolean
+    WantsAtt = ((fmt Mod 2) = 1)
+End Function
+
+Private Function IsMsg(ByVal fmt As Long) As Boolean
+    IsMsg = (fmt <= 2)
+End Function
+
+Private Function WantsPdf(ByVal fmt As Long) As Boolean
+    WantsPdf = (fmt = 3 Or fmt = 4 Or fmt >= 7)
+End Function
+
+Private Function WantsDocx(ByVal fmt As Long) As Boolean
+    WantsDocx = (fmt >= 5)
+End Function
+
+'=============================================================================
+' === QUESTION 3 : BILAN ET DESTINATION =======================================
+' Renvoie "" si annule.
+'=============================================================================
+Private Function AskDestination(ByVal scopeTxt As String, ByVal fmt As Long) As String
+    Dim fso As Object, dest As String, other As String, prompt As String
+
+    AskDestination = ""
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    dest = RegGet("LastDest")
+    If Len(dest) > 0 Then
+        If Not fso.FolderExists(dest) Then dest = ""
+    End If
+    If Len(dest) = 0 Then dest = modConfig.DesktopPath()
+
+    Do
+        prompt = mCount & T(" mail(s) ~a exporter", " mail(s) to export") & vbCrLf & _
+                 scopeTxt & vbCrLf & FormatLabel(fmt) & NotesText() & vbCrLf & vbCrLf & _
+                 DurationText(fmt) & _
+                 T("Destination : ", "Destination: ") & dest
+        Select Case modMsgBoxCustom.Confirm3(prompt, UiTitle(), _
+                    T("&Exporter", "&Export"), T("Autre &dossier", "Other &folder"), _
+                    T("A&nnuler", "&Cancel"), vbQuestion, 0, 1)
+            Case vbYes
+                If Len(dest) > MAX_DEST_LEN Then
+                    modUi.Inform T("Ce chemin est trop long pour y ranger des exports. Choisissez un dossier plus proche de la racine.", _
+                                   "This path is too long to hold exports. Pick a folder closer to the root."), _
+                                 UiTitle(), vbExclamation
+                Else
+                    AskDestination = dest
+                    Exit Function
+                End If
+            Case vbNo
+                other = BrowseDisk()
+                If Len(other) > 0 Then dest = other
+            Case Else
+                Exit Function
+        End Select
+    Loop
+End Function
+
+' Duree d'apres le dernier export de la meme forme ; PDF / Word : 2,3 s par
+' mail mesurees en novembre 2026. Rien d'affiche si on ne sait pas.
+Private Function DurationText(ByVal fmt As Long) As String
+    Dim perMail As Double, sec As Double, res As String
+    perMail = Val(RegGet("MsPerMail_" & fmt))
+    If perMail <= 0 And Not IsMsg(fmt) Then perMail = 2300
+    sec = perMail * mCount / 1000
+    If sec >= 60 Then
+        res = T("Dur~ee estim~ee : environ ", "Estimated time: about ") & CLng(sec / 60) & " min. "
+    End If
+    If mCount > 20 Then
+        res = res & T("Outlook reste bloqu~e pendant l'export.", "Outlook is blocked during the export.")
+    End If
+    If Len(res) > 0 Then res = res & vbCrLf & vbCrLf
+    DurationText = res
+End Function
+
+' Fenetre Windows de choix de dossier (tout le poste et les lecteurs reseau).
+Private Function BrowseDisk() As String
+    Dim sh As Object, picked As Object
+    On Error Resume Next
+    BrowseDisk = ""
+    Set sh = CreateObject("Shell.Application")
+    Set picked = sh.BrowseForFolder(0&, _
+        T("Dossier de destination des exports", "Destination folder for the exports"), 1 + 64)
+    If picked Is Nothing Then Exit Function
+    BrowseDisk = CStr(picked.Self.Path)
+End Function
+
+'=============================================================================
+' === EXPORT ==================================================================
+'=============================================================================
+Private Sub RunExport(ByVal destDir As String, ByVal fmt As Long, _
+                      ByVal scopeTxt As String, ByVal answer As String)
+    Dim ns As Object, fso As Object, wd As Object
+    Dim i As Long, nOk As Long, nFail As Long, nAttFail As Long
+    Dim runDir As String, digits As String, msg As String, sumNote As String
+    Dim startMs As Double, spentMs As Double
+    Dim errNo As Long, errDesc As String
+
+    On Error GoTo ErrH
+    startMs = modCommon.TickMs()
+    Set ns = Application.GetNamespace("MAPI")
+    Set fso = CreateObject("Scripting.FileSystemObject")
+
+    If mCount = 1 Then
+        runDir = destDir
+        mDir(1) = ""                             ' pose directement, sans arborescence
+    Else
+        runDir = FreePath(fso, destDir, "Export " & Format$(Now, "yyyy-mm-dd hhnn") & " - " & _
+                          CleanName(scopeTxt, MAX_SEG_LEN), "")
+        fso.CreateFolder runDir
+    End If
+    modDebugLog.DInfo MOD_NAME, "Export de " & mCount & " mail(s), forme " & fmt & ", vers " & runDir
+
+    If mCount > 20 Then
+        modUi.Toast T("Export de ", "Exporting ") & mCount & T(" mails en cours...", " mails..."), uiInfo
+    End If
+    If Not IsMsg(fmt) Then
+        Set wd = CreateObject("Word.Application")
+        wd.Visible = False
+        wd.DisplayAlerts = 0                     ' wdAlertsNone
+    End If
+
+    digits = String$(3, "0")
+    If mCount > 999 Then digits = String$(Len(CStr(mCount)), "0")
+    For i = 1 To mCount
+        DoEvents
+        modCommon.SetStatus MOD_NAME, "Export " & i & "/" & mCount
+        If ExportOne(ns, fso, wd, i, fmt, runDir, Format$(i, digits), nAttFail) Then
+            nOk = nOk + 1
+        Else
+            nFail = nFail + 1
+        End If
+    Next i
+    spentMs = modCommon.ElapsedMs(startMs)
+
+    On Error Resume Next
+    If Not wd Is Nothing Then wd.Quit False
+    Set wd = Nothing
+    PurgeTempExports
+    On Error GoTo ErrH
+
+    If mCount > 1 Then
+        If WriteSummary(runDir) Then
+            sumNote = T("Sommaire Excel cr~e~e.", "Excel summary created.")
+        Else
+            sumNote = T("Le sommaire Excel n'a pas pu ~xtre cr~e~e (voir le journal).", _
+                        "The Excel summary could not be created (see the log).")
+        End If
+    End If
+
+    RegSet "LastScope", answer
+    RegSet "LastFormat", CStr(fmt)
+    RegSet "LastDest", destDir
+    If nOk >= 5 Then RegSet "MsPerMail_" & fmt, CStr(CLng(spentMs / mCount))
+    modDebugLog.DInfo MOD_NAME, "Export fini : ok=" & nOk & " echecs=" & nFail & _
+        " pj non enregistrees=" & nAttFail & " en " & Format$(spentMs / 1000, "0") & " s"
+
+    msg = nOk & T(" mail(s) export~e(s).", " mail(s) exported.")
+    If nFail > 0 Then msg = msg & vbCrLf & nFail & T(" ~echec(s).", " failure(s).")
+    If nAttFail > 0 Then msg = msg & vbCrLf & nAttFail & _
+        T(" pi~fce(s) jointe(s) non enregistr~ee(s).", " attachment(s) not saved.")
+    If Len(sumNote) > 0 Then msg = msg & vbCrLf & sumNote
+    If nFail + nAttFail > 0 Then
+        If mCount > 1 Then
+            msg = msg & vbCrLf & T("D~etail : colonne ~Etat du sommaire et journal.", _
+                                   "Details: Status column of the summary, and the log.")
+        Else
+            msg = msg & vbCrLf & T("D~etail dans le journal.", "Details in the log.")
+        End If
+    End If
+    msg = msg & vbCrLf & vbCrLf & runDir & vbCrLf & vbCrLf & T("Ouvrir le dossier ?", "Open the folder?")
+    If modUi.Ask(msg, UiTitle(), vbYesNo + IIf(nFail + nAttFail > 0, vbExclamation, vbInformation)) = vbYes Then
+        OpenFolder runDir
+    End If
+    Exit Sub
+
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    Resume CleanFail
+CleanFail:
+    On Error Resume Next
+    If Not wd Is Nothing Then wd.Quit False
+    Set wd = Nothing
+    PurgeTempExports
+    modDebugLog.DError MOD_NAME, "RunExport err " & errNo & " - " & errDesc
+    modUi.Fail T("Erreur pendant l'export : ", "Error during export: ") & errDesc, UiTitle()
+End Sub
+
+'=============================================================================
+' ExportOne : un mail. Un echec est note au sommaire et n'arrete pas le lot.
+' True = tous les fichiers demandes pour ce mail existent (une piece jointe
+' refusee est comptee a part, dans nAttFail).
+'=============================================================================
+Private Function ExportOne(ByVal ns As Object, ByVal fso As Object, ByVal wd As Object, _
+                           ByVal idx As Long, ByVal fmt As Long, ByVal runDir As String, _
+                           ByVal numTxt As String, ByRef nAttFail As Long) As Boolean
+    Dim itm As Object, doc As Object
+    Dim outDir As String, baseName As String, mainPath As String, onePath As String
+    Dim tmpHtm As String, attNames As String, attFailed As String, statusTxt As String
+    Dim subjectTxt As String, senderTxt As String, toTxt As String, ccTxt As String
+    Dim dMail As Date
+    Dim errNo As Long, errDesc As String
+
+    ExportOne = False
+    On Error GoTo ErrH
+    Set itm = ns.GetItemFromID(mEid(idx), mSid(idx))
+    dMail = MailDate(itm)
+    subjectTxt = modCommon.SafeSubject(itm)
+    senderTxt = RawSender(itm)
+    toTxt = RawTo(itm)
+    ccTxt = SafeCc(itm)
+    attNames = AttachmentNames(itm)
+
+    outDir = EnsureDir(fso, runDir, mDir(idx))
+    baseName = subjectTxt
+    If Len(Trim$(baseName)) = 0 Then baseName = T("(sans objet)", "(no subject)")
+    baseName = CleanName(numTxt & "_" & Format$(dMail, "yyyy-mm-dd_hhnn") & " - " & baseName, MAX_NAME_LEN)
+
+    If IsMsg(fmt) Then
+        mainPath = FreePath(fso, outDir, baseName, ".msg")
+        If WantsAtt(fmt) Or Len(attNames) = 0 Then
+            itm.SaveAs mainPath, SAVE_MSG_UNICODE
+        Else
+            SaveMsgWithoutAttachments ns, itm, mainPath
+        End If
+        CheckWritten fso, mainPath
+    Else
+        Set doc = BuildWordDoc(wd, itm, attNames, tmpHtm)
+        If doc Is Nothing Then Err.Raise vbObjectError + 513, MOD_NAME, "Word n'a pas ouvert le mail"
+        If WantsDocx(fmt) Then
+            onePath = FreePath(fso, outDir, baseName, ".docx")
+            doc.SaveAs2 onePath, WD_FORMAT_DOCX
+            CheckWritten fso, onePath
+            mainPath = onePath
+        End If
+        If WantsPdf(fmt) Then
+            onePath = FreePath(fso, outDir, baseName, ".pdf")
+            doc.ExportAsFixedFormat onePath, WD_EXPORT_PDF, False, WD_EXPORT_OPT_DOC
+            CheckWritten fso, onePath
+            mainPath = onePath
+        End If
+        doc.Close False
+        Set doc = Nothing
+        If Len(tmpHtm) > 0 Then
+            On Error Resume Next
+            Kill tmpHtm                          ' texte du mail en clair
+            On Error GoTo ErrH
+        End If
+        If WantsAtt(fmt) And Len(attNames) > 0 Then
+            attFailed = SaveAttachments(fso, itm, outDir, runDir, numTxt, dMail, _
+                                        senderTxt, subjectTxt, nAttFail)
+        End If
+    End If
+
+    statusTxt = "OK"
+    If Len(attFailed) > 0 Then
+        statusTxt = T("Pi~fce(s) jointe(s) non enregistr~ee(s) : ", "Attachment(s) not saved: ") & attFailed
+    End If
+    AddSummaryRow idx, dMail, senderTxt, toTxt, ccTxt, subjectTxt, attNames, _
+                  Mid$(mainPath, Len(runDir) + 2), statusTxt
+    ExportOne = True
+    Exit Function
+
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    Resume CleanFail
+CleanFail:
+    On Error Resume Next
+    If Not doc Is Nothing Then doc.Close False
+    modDebugLog.DError MOD_NAME, "Mail " & idx & " : err " & errNo & " - " & errDesc
+    AddSummaryRow idx, dMail, senderTxt, toTxt, ccTxt, subjectTxt, attNames, "", _
+                  T("~ECHEC : ", "FAILED: ") & errDesc
+End Function
+
+' Un enregistrement peut echouer sans lever d'erreur : on verifie le fichier.
+Private Sub CheckWritten(ByVal fso As Object, ByVal fullPath As String)
+    If Not fso.FileExists(fullPath) Then
+        Err.Raise vbObjectError + 514, MOD_NAME, "fichier non ecrit : " & fullPath
+    End If
+End Sub
+
+' MSG sans pieces jointes, en travaillant sur une COPIE dans %TEMP%.
+' Leve une erreur si une piece jointe reste : rien n'est alors livre.
+Private Sub SaveMsgWithoutAttachments(ByVal ns As Object, ByVal itm As Object, _
+                                      ByVal target As String)
+    Dim cpy As Object, tmpMsg As String
+    Dim i As Long
+
+    Randomize
+    tmpMsg = Environ$("TEMP") & "\" & TMP_PREFIX & Format$(Now, "yyyymmddhhnnss") & _
+             "_" & CStr(Int(Rnd * 1000000)) & ".msg"
+    itm.SaveAs tmpMsg, SAVE_MSG_UNICODE
+    Set cpy = ns.OpenSharedItem(tmpMsg)
+    For i = cpy.Attachments.Count To 1 Step -1
+        If AttKind(cpy.Attachments.Item(i), cpy) <> AK_INLINE Then cpy.Attachments.Item(i).Delete
+    Next i
+    If Len(AttachmentNames(cpy)) > 0 Then
+        cpy.Close CLOSE_DISCARD
+        Err.Raise vbObjectError + 515, MOD_NAME, "pieces jointes non retirees de la copie"
+    End If
+    cpy.SaveAs target, SAVE_MSG_UNICODE
+    cpy.Close CLOSE_DISCARD
+    Set cpy = Nothing
+    On Error Resume Next
+    Kill tmpMsg                                  ' sinon purge en fin d'export
+End Sub
+
+'=============================================================================
+' === PIECES JOINTES ==========================================================
+'=============================================================================
+' Nature d'une piece jointe (memes criteres que modThreadAttachments.Classify,
+' sans le tri par taille : ici on ne laisse de cote que l'invisible).
+Private Function AttKind(ByVal att As Object, ByVal itm As Object) As Long
+    Dim pa As Object
+    Dim ty As Long, meth As Long
+    Dim hid As Variant
+    Dim cid As String, htm As String
+
+    AttKind = AK_FILE
+    On Error Resume Next
+    ty = 0
+    ty = att.Type
+    Set pa = att.PropertyAccessor
+    meth = 0
+    meth = CLng(pa.GetProperty(PR_ATTACH_METHOD))
+    If meth = ATT_WEB_REF Or (ty <> ATT_BY_VALUE And ty <> ATT_EMBEDDED) Then
+        AttKind = AK_LINK
+        Exit Function
+    End If
+    hid = False
+    hid = pa.GetProperty(PR_ATTACH_HIDDEN)
+    If VarType(hid) = vbBoolean Then
+        If hid Then
+            AttKind = AK_INLINE
+            Exit Function
+        End If
+    End If
+    cid = ""
+    cid = Trim$(CStr(pa.GetProperty(PR_ATTACH_CONTENT_ID)))
+    cid = Replace(Replace(cid, "<", ""), ">", "")
+    If Len(cid) > 0 Then
+        htm = ""
+        htm = CStr(itm.HTMLBody)
+        If InStr(1, htm, "cid:" & cid, vbTextCompare) > 0 Then AttKind = AK_INLINE
+    End If
+End Function
+
+Private Function AttName(ByVal att As Object) As String
+    Dim nm As String, ty As Long
+    On Error Resume Next
+    nm = ""
+    nm = Trim$(CStr(att.FileName))
+    If Len(nm) = 0 Then nm = Trim$(CStr(att.DisplayName))
+    If Len(nm) = 0 Then nm = "message"
+    ty = 0
+    ty = att.Type
+    If ty = ATT_EMBEDDED Then
+        If LCase$(Right$(nm, 4)) <> ".msg" Then nm = nm & ".msg"
+    End If
+    AttName = nm
+End Function
+
+' Noms des pieces jointes visibles, separes par "; " ("" = aucune).
+Private Function AttachmentNames(ByVal itm As Object) As String
+    Dim atts As Object, att As Object
+    Dim i As Long, n As Long, k As Long, res As String
+    On Error Resume Next
+    n = 0
+    Set atts = itm.Attachments
+    n = atts.Count
+    For i = 1 To n
+        Set att = Nothing
+        Set att = atts.Item(i)
+        If Not att Is Nothing Then
+            k = AttKind(att, itm)
+            If k <> AK_INLINE Then
+                If Len(res) > 0 Then res = res & "; "
+                res = res & AttName(att)
+                If k = AK_LINK Then res = res & T(" (lien)", " (link)")
+            End If
+        End If
+    Next i
+    AttachmentNames = res
+End Function
+
+' Enregistre les pieces jointes a cote du mail. Renvoie les noms refuses.
+' Un lien cloud n'est pas un fichier : cite, ni telecharge ni compte en echec.
+Private Function SaveAttachments(ByVal fso As Object, ByVal itm As Object, _
+                                 ByVal outDir As String, ByVal runDir As String, _
+                                 ByVal numTxt As String, ByVal dMail As Date, _
+                                 ByVal senderTxt As String, ByVal subjectTxt As String, _
+                                 ByRef nAttFail As Long) As String
+    Dim att As Object
+    Dim i As Long, p As Long, errNo As Long
+    Dim nm As String, stem As String, ext As String, target As String, res As String
+    Dim written As Boolean
+
+    For i = 1 To itm.Attachments.Count
+        Set att = itm.Attachments.Item(i)
+        If AttKind(att, itm) = AK_FILE Then
+            nm = AttName(att)
+            stem = nm
+            ext = ""
+            p = InStrRev(nm, ".")
+            If p > 1 And Len(nm) - p <= 10 Then
+                stem = Left$(nm, p - 1)
+                ext = "." & CleanName(Mid$(nm, p + 1), 10)
+            End If
+            target = FreePath(fso, outDir, CleanName(numTxt & T("_PJ_", "_ATT_") & stem, MAX_NAME_LEN), ext)
+            On Error Resume Next
+            Err.Clear
+            att.SaveAsFile target
+            errNo = Err.Number
+            written = False
+            written = fso.FileExists(target)
+            On Error GoTo 0
+            If errNo = 0 And written Then
+                mAttRows.Add Array(CLng(numTxt), dMail, senderTxt, subjectTxt, _
+                                   Mid$(target, Len(runDir) + 2))
+            Else
+                nAttFail = nAttFail + 1
+                If Len(res) > 0 Then res = res & "; "
+                res = res & nm
+                modDebugLog.DError MOD_NAME, "Mail " & numTxt & " : piece jointe non enregistree (err " & errNo & ")"
+            End If
+        End If
+    Next i
+    SaveAttachments = res
+End Function
+
+'=============================================================================
+' === NOMS ET CHEMINS =========================================================
+'=============================================================================
+' Nom de fichier ou de dossier sur : sans caractere interdit ou de controle,
+' sans "#" ni "%" (ils cassent les liens Excel), sans point ni espace final.
+Private Function CleanName(ByVal s As String, ByVal maxLen As Long) As String
+    Dim i As Long, c As Long, res As String
+
+    s = modCommon.SanitizeFileName(s)
+    For i = 1 To Len(s)
+        c = AscW(Mid$(s, i, 1))
+        If c < 0 Or c >= 32 Then res = res & Mid$(s, i, 1)
+    Next i
+    res = Replace(Replace(res, "#", "_"), "%", "_")
+    If Len(res) > maxLen Then
+        res = Left$(res, maxLen)
+        ' ne pas couper un emoji en deux (premiere moitie : D800 a DBFF)
+        c = AscW(Right$(res, 1))
+        If c < 0 Then c = c + 65536
+        If c >= 55296 And c <= 56319 Then res = Left$(res, Len(res) - 1)
+    End If
+    Do While Len(res) > 0
+        If Right$(res, 1) <> "." And Right$(res, 1) <> " " Then Exit Do
+        res = Left$(res, Len(res) - 1)
+    Loop
+    Select Case UCase$(res)                      ' noms reserves par Windows
+        Case "CON", "PRN", "AUX", "NUL": res = "_" & res
+        Case Else
+            If Len(res) = 4 Then
+                If (UCase$(Left$(res, 3)) = "COM" Or UCase$(Left$(res, 3)) = "LPT") And _
+                   InStr(1, "123456789", Right$(res, 1)) > 0 Then res = "_" & res
+            End If
+    End Select
+    CleanName = res
+End Function
+
+' Chemin complet libre dans parentDir : nom raccourci pour rester sous la
+' limite de Windows, puis " (2)", " (3)"... si le nom est pris.
+Private Function FreePath(ByVal fso As Object, ByVal parentDir As String, _
+                          ByVal baseName As String, ByVal ext As String) As String
+    Dim room As Long, n As Long, res As String, root As String
+
+    root = parentDir
+    If Right$(root, 1) <> "\" Then root = root & "\"
+    room = MAX_PATH_LEN - Len(root) - Len(ext) - 6
+    If Len(baseName) > room Then baseName = CleanName(baseName, room)
+    res = root & baseName & ext
+    n = 1
+    Do While fso.FileExists(res) Or fso.FolderExists(res)
+        n = n + 1
+        res = root & baseName & " (" & n & ")" & ext
+    Loop
+    FreePath = res
+End Function
+
+' Cree au besoin le sous-dossier relDir ("A\B\C") sous runDir. Trop profond :
+' on s'arrete au dernier niveau qui tient (les numeros restent uniques).
+Private Function EnsureDir(ByVal fso As Object, ByVal runDir As String, _
+                           ByVal relDir As String) As String
+    Dim parts() As String, i As Long, cur As String, nxt As String
+
+    cur = runDir
+    If Len(relDir) > 0 Then
+        parts = Split(relDir, "\")
+        For i = LBound(parts) To UBound(parts)
+            nxt = cur & "\" & parts(i)
+            If Len(nxt) > MAX_DIR_LEN Then Exit For
+            If Not fso.FolderExists(nxt) Then fso.CreateFolder nxt
+            cur = nxt
+        Next i
+    End If
+    EnsureDir = cur
+End Function
+
+'=============================================================================
+' === SOMMAIRE EXCEL ==========================================================
+'=============================================================================
+Private Sub AddSummaryRow(ByVal idx As Long, ByVal dMail As Date, ByVal senderTxt As String, _
+                          ByVal toTxt As String, ByVal ccTxt As String, _
+                          ByVal subjectTxt As String, ByVal attNames As String, _
+                          ByVal relPath As String, ByVal statusTxt As String)
+    mRows.Add Array(idx, dMail, senderTxt, toTxt, ccTxt, subjectTxt, attNames, _
+                    mSrc(idx), relPath, statusTxt)
+End Sub
+
+' Instance Excel a part, jamais celle de l'utilisateur. Les colonnes de texte
+' passent au format Texte AVANT l'ecriture : un objet qui commence par "="
+' n'est jamais lu comme une formule.
+Private Function WriteSummary(ByVal runDir As String) As Boolean
+    Dim xlApp As Object, wb As Object, ws As Object
+    Dim target As String, errNo As Long, errDesc As String
+
+    WriteSummary = False
+    On Error GoTo ErrH
+    target = runDir & "\" & T("_Sommaire", "_Summary") & ".xlsx"
+    Set xlApp = CreateObject("Excel.Application")
+    xlApp.Visible = False
+    xlApp.DisplayAlerts = False
+    Set wb = xlApp.Workbooks.Add
+    ' Enregistre d'abord : les liens relatifs partent du dossier du classeur.
+    wb.SaveAs target, 51
+
+    Set ws = wb.Worksheets.Item(1)
+    ws.Name = "Mails"
+    FillSheet ws, mRows, SUM_COLS, 9, Array(T("Num~ero", "Number"), "Date", T("De", "From"), T("A", "To"), "Cc", _
+        T("Objet", "Subject"), T("Pi~fces jointes", "Attachments"), T("Dossier Outlook", "Outlook folder"), _
+        T("Fichier", "File"), T("~Etat", "Status")), Array(9, 16, 26, 34, 26, 50, 34, 34, 50, 16)
+    If mAttRows.Count > 0 Then
+        Set ws = wb.Worksheets.Add(, wb.Worksheets.Item(wb.Worksheets.Count))
+        ws.Name = T("Pi~fces jointes", "Attachments")
+        FillSheet ws, mAttRows, ATT_COLS, 5, Array(T("Num~ero", "Number"), "Date", T("De", "From"), _
+            T("Objet du mail", "Mail subject"), T("Fichier", "File")), Array(9, 16, 26, 50, 60)
+        wb.Worksheets.Item(1).Activate
+    End If
+    wb.Save
+    wb.Close False
+    Set wb = Nothing
+    xlApp.Quit
+    WriteSummary = True
+    Exit Function
+
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    Resume CleanFail
+CleanFail:
+    On Error Resume Next
+    If Not wb Is Nothing Then wb.Close False
+    If Not xlApp Is Nothing Then xlApp.Quit
+    modDebugLog.DError MOD_NAME, "WriteSummary err " & errNo & " - " & errDesc
+End Function
+
+Private Sub FillSheet(ByVal ws As Object, ByVal rowList As Collection, ByVal nCols As Long, _
+                      ByVal linkCol As Long, ByVal heads As Variant, ByVal widths As Variant)
+    Dim grid() As Variant, one As Variant
+    Dim r As Long, c As Long, n As Long
+
+    n = rowList.Count
+    ReDim grid(1 To n + 1, 1 To nCols)
+    For c = 1 To nCols
+        grid(1, c) = heads(c - 1)
+        ws.Columns(c).ColumnWidth = widths(c - 1)
+        If c > 2 Then ws.Columns(c).NumberFormat = "@"
+    Next c
+    ws.Columns(2).NumberFormat = "dd/mm/yyyy hh:mm"
+    r = 1
+    For Each one In rowList                      ' For Each : Item(i) est lent sur un gros lot
+        r = r + 1
+        grid(r, 1) = one(0)
+        If one(1) > 0 Then grid(r, 2) = one(1) Else grid(r, 2) = ""
+        For c = 3 To nCols
+            grid(r, c) = Left$(CStr(one(c - 1)), CELL_MAX)
+        Next c
+    Next one
+    ws.Range(ws.Cells(1, 1), ws.Cells(n + 1, nCols)).Value = grid
+    ' Contenu pose en texte : retour au format Standard (en format Texte,
+    ' Excel peut afficher ##### au-dela de 255 caracteres).
+    For c = 3 To nCols
+        ws.Columns(c).NumberFormat = "General"
+    Next c
+    ws.Rows(1).Font.Bold = True
+
+    For r = 2 To n + 1
+        If Len(grid(r, linkCol)) > 0 Then
+            ws.Hyperlinks.Add ws.Cells(r, linkCol), Replace(grid(r, linkCol), "\", "/")
+        End If
+    Next r
+    On Error Resume Next                         ' confort seulement
+    ws.Range(ws.Cells(1, 1), ws.Cells(n + 1, nCols)).AutoFilter
+    ws.Activate
+    ws.Application.ActiveWindow.SplitRow = 1
+    ws.Application.ActiveWindow.FreezePanes = True
+End Sub
+
+'=============================================================================
+' === LECTURES PROTEGEES, MEMOIRE =============================================
+'=============================================================================
+Private Function RawSender(ByVal mail As Object) As String
+    Dim s As String
+    On Error Resume Next
+    s = mail.SenderName
+    If Len(s) = 0 Then s = mail.SenderEmailAddress
+    RawSender = s
+End Function
+
+' Une invitation ou un rapport n'a pas de propriete To / CC : reste vide.
+Private Function RawTo(ByVal mail As Object) As String
+    On Error Resume Next
+    RawTo = ""
+    RawTo = CStr(mail.To)
+End Function
+
+Private Function SafeCc(ByVal mail As Object) As String
+    On Error Resume Next
+    SafeCc = ""
+    SafeCc = CStr(mail.CC)
+End Function
+
+Private Function DayText(ByVal d As Date) As String
+    DayText = Format$(d, "dd\/mm\/yyyy")
+End Function
+
+Private Function DateText(ByVal d As Date) As String
+    If d > 0 Then DateText = Format$(d, "dd\/mm\/yyyy hh\:nn")
+End Function
+
+Private Function RegGet(ByVal keyName As String) As String
+    On Error Resume Next
+    RegGet = ""
+    RegGet = GetSetting(REG_APP, REG_SECTION, keyName, "")
+End Function
+
+Private Sub RegSet(ByVal keyName As String, ByVal newValue As String)
+    On Error Resume Next
+    SaveSetting REG_APP, REG_SECTION, keyName, newValue
+End Sub
+
+'=============================================================================
+' === RENDU PDF / WORD (inchange depuis la v3.2, sauf l'en-tete du mail) ======
+'=============================================================================
+'=============================================================================
+' BuildWordDoc
+' Cree un document Word et y injecte le HTML du mail + un en-tete (De / A /
+' Date / Objet). Renvoie le Document, ou Nothing en cas d'echec.
+'
+' Methode : on ecrit le HTMLBody dans un fichier .htm temporaire (UTF-8 via
+' ADODB.Stream), puis Word l'ouvre. C'est nettement plus fiable que
+' d'injecter du HTML dans la presse-papier ou via Range.
+' v3.2 (F3-14) : tmpPath (ByRef) rend le chemin du .htm temporaire ; c'est
+' l'appelant qui l'efface APRES doc.Close (Word le tient ouvert d'ici la).
+' En cas d'echec avant l'ouverture par Word, il est efface ici.
+'=============================================================================
+Private Function BuildWordDoc(ByVal wd As Object, ByVal mail As Object, _
+                              ByVal attNames As String, ByRef tmpPath As String) As Object
+    On Error GoTo ErrH
+
+    Dim htm As String
+    htm = BuildHTML(mail, attNames)
+
+    Dim tmp As String
+    Randomize   ' v3.1 (B11) : graine, sinon Rnd rejoue la meme sequence
+    tmp = Environ$("TEMP") & "\" & TMP_PREFIX & Format(Now, "yyyymmddhhnnss") & _
+          "_" & CStr(Int(Rnd * 100000)) & ".htm"
+
+    ' Ecriture UTF-8 BOM via ADODB.Stream (preserve les accents du HTML)
+    Dim stm As Object
+    Set stm = CreateObject("ADODB.Stream")
+    stm.Type = 2                 ' adTypeText
+    stm.Charset = "utf-8"
+    stm.Open
+    stm.WriteText htm
+    stm.SaveToFile tmp, 2        ' adSaveCreateOverWrite
+    stm.Close
+    Set stm = Nothing
+
+    Dim doc As Object
+    Set doc = wd.Documents.Open(FileName:=tmp, ConfirmConversions:=False, _
+                                ReadOnly:=False, AddToRecentFiles:=False, _
+                                Format:=0)   ' wdOpenFormatAuto (parse HTML tolerant)
+
+    ' v3.2 (F3-14) : PAS de Kill ici - Word tient le fichier ouvert, le Kill
+    ' echouait en silence et le .htm restait dans %TEMP%. L'appelant
+    ' l'efface apres doc.Close.
+    tmpPath = tmp
+
+    Set BuildWordDoc = doc
+    Exit Function
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "BuildWordDoc error " & Err.Number & _
+        " - " & Err.Description
+    Set BuildWordDoc = Nothing
+    ' Document non ouvert : le .htm n'est tenu par personne, on l'efface.
+    On Error Resume Next
+    If Len(tmp) > 0 Then Kill tmp
+    tmpPath = ""
+End Function
+
+'=============================================================================
+' PurgeTempExports (v3.2, F3-14) : efface les fichiers temporaires
+' exportmail_*.htm restes dans %TEMP% (lot interrompu, exports des versions
+' precedentes). A appeler une fois Word ferme (sinon fichiers verrouilles).
+' Un fichier verrouille est simplement saute.
+'=============================================================================
+Private Sub PurgeTempExports()
+    On Error Resume Next
+    Dim dirTmp As String, f As String, n As Long
+    Dim names As Collection, v As Variant
+    dirTmp = Environ$("TEMP")
+    If Len(dirTmp) = 0 Then Exit Sub
+    Set names = New Collection
+    f = Dir(dirTmp & "\" & TMP_PREFIX & "*.*")
+    Do While Len(f) > 0
+        names.Add f
+        f = Dir()
+    Loop
+    For Each v In names
+        Err.Clear
+        Kill dirTmp & "\" & CStr(v)
+        If Err.Number = 0 Then n = n + 1
+    Next v
+    Err.Clear
+    If n > 0 Then modDebugLog.DDebug MOD_NAME, "Fichiers temporaires d'export effaces : " & n
+End Sub
+
+'=============================================================================
+' BuildHTML
+' Assemble un document HTML PROPRE : un seul squelette html/head/body, avec
+' l'en-tete metadonnees (De/A/Date/Objet) puis le corps du mail.
+'
+' POURQUOI on ne reutilise PAS le squelette du mail : les NDR Microsoft
+' ("Non remis") ont un HTML malforme (DEUX <head>, <meta> entre les deux).
+' Word, en ouvrant ce HTML, s'arrete au premier </head> et ne rend que
+' l'en-tete -> corps vide a l'export. On extrait donc uniquement le contenu
+' interne du <body> source (ou tout le HTML s'il n'a pas de <body>), on retire
+' les balises de structure parasites, puis on enveloppe dans NOTRE squelette.
+'=============================================================================
+Private Function BuildHTML(ByVal mail As Object, ByVal attNames As String) As String
+    On Error Resume Next
+
+    Dim bodyHtml As String
+    Dim htmlSrc As String
+    htmlSrc = ""
+    htmlSrc = mail.HTMLBody          ' peut lever / etre vide sur ReportItem
+
+    If HtmlUsable(htmlSrc) Then
+        bodyHtml = ExtractBodyContent(htmlSrc)
+    Else
+        ' HTMLBody absent (ReportItem/NDR : .HTMLBody leve l'erreur 438) ou
+        ' sans balise reelle : on rend le Body texte. modCommon.EscapeHTML, puis
+        ' on rend les liens "<https://...>" cliquables, le tout en <pre> pour
+        ' preserver la mise en page texte du rapport de non-distribution.
+        Dim txt As String
+        txt = modCommon.EscapeHTML(SafeBody(mail))
+        txt = TextLinksToHtml(txt)
+        bodyHtml = "<pre style=""font-family:Calibri,Arial,sans-serif;" & _
+                "font-size:11pt;white-space:pre-wrap;word-wrap:break-word;"">" & _
+                txt & "</pre>"
+    End If
+
+    Dim headerHtml As String
+    headerHtml = "<div style=""font-family:Calibri,Arial,sans-serif;font-size:11pt;" & _
+             "border-bottom:1px solid #999;padding-bottom:8px;margin-bottom:12px;"">" & _
+             HeaderLine(T("De", "From"), SafeSender(mail)) & _
+             HeaderLine(T("A", "To"), SafeTo(mail)) & _
+             HeaderLine("Cc", modCommon.EscapeHTML(SafeCc(mail))) & _
+             HeaderLine("Date", DateText(MailDate(mail))) & _
+             HeaderLine(T("Objet", "Subject"), modCommon.EscapeHTML(modCommon.SafeSubject(mail))) & _
+             HeaderLine(T("Pi~fces jointes", "Attachments"), modCommon.EscapeHTML(attNames)) & _
+             "</div>"
+
+    BuildHTML = "<html><head><meta http-equiv=""Content-Type"" " & _
+                     "content=""text/html; charset=utf-8"" /></head><body>" & _
+                     headerHtml & bodyHtml & "</body></html>"
+End Function
+
+'=============================================================================
+' HtmlUsable
+' True si la chaine contient un vrai contenu HTML (au moins une balise <body>
+' ou <table> ou <div> ou <p>). Un HTMLBody vide, ou reduit a "<html></html>"
+' sans contenu, est considere comme NON exploitable -> on basculera sur Body.
+' Indispensable pour les ReportItem/NDR ou .HTMLBody peut etre vide en VBA.
+'=============================================================================
+Private Function HtmlUsable(ByVal s As String) As Boolean
+    On Error Resume Next
+    If Len(Trim$(s)) = 0 Then Exit Function
+    Dim u As String: u = LCase$(s)
+    If InStr(u, "<body") > 0 _
+       Or InStr(u, "<table") > 0 _
+       Or InStr(u, "<div") > 0 _
+       Or InStr(u, "<p>") > 0 _
+       Or InStr(u, "<p ") > 0 Then
+        HtmlUsable = True
+    End If
+End Function
+
+'=============================================================================
+' SafeBody : Body texte du message, protege (un ReportItem peut lever).
+'=============================================================================
+Private Function SafeBody(ByVal mail As Object) As String
+    On Error Resume Next
+    SafeBody = mail.Body
+End Function
+
+'=============================================================================
+' TextLinksToHtml
+' Dans un texte DEJA echappe HTML, transforme les liens au format Outlook
+' "&lt;https://...&gt;" en ancres <a href> cliquables. Le Body d'un NDR
+' contient ses URLs sous cette notation texte ; sans ca elles restent du
+' texte mort dans l'export. Conservateur : ne touche qu'aux blocs &lt;http...&gt;.
+'=============================================================================
+Private Function TextLinksToHtml(ByVal s As String) As String
+    On Error Resume Next
+    Dim out As String, pos As Long, startPos As Long
+    startPos = 1
+    Do
+        pos = InStr(startPos, s, "&lt;http")
+        If pos = 0 Then
+            out = out & Mid$(s, startPos)
+            Exit Do
+        End If
+        ' Texte avant le lien
+        out = out & Mid$(s, startPos, pos - startPos)
+        ' Fin du lien = prochain "&gt;"
+        Dim finPos As Long
+        finPos = InStr(pos, s, "&gt;")
+        If finPos = 0 Then
+            out = out & Mid$(s, pos)
+            Exit Do
+        End If
+        ' URL entre "&lt;" (4 chars) et "&gt;"
+        Dim url As String
+        url = Mid$(s, pos + 4, finPos - (pos + 4))
+        out = out & "<a href=""" & url & """>" & url & "</a>"
+        startPos = finPos + 4    ' apres "&gt;"
+    Loop
+    TextLinksToHtml = out
+End Function
+
+' Renvoie le contenu INTERNE du <body> d'un fragment HTML (ce qui est entre
+' <body...> et </body>), apres avoir retire tout bloc <head>...</head>. Si le
+' fragment n'a pas de <body>, on retire seulement les <html>/<head> et on
+' renvoie le reste. Objectif : ne garder QUE le contenu visible, sans aucune
+' balise de structure (html/head/body) qui ferait doublon avec notre squelette.
+'=============================================================================
+Private Function ExtractBodyContent(ByVal html As String) As String
+    On Error Resume Next
+    Dim s As String: s = html
+
+    ' 1. Retirer tous les blocs <head>...</head> (insensible casse, multi-bloc)
+    s = RemoveBlocks(s, "<head", "</head>")
+
+    ' 2. Isoler le contenu entre le 1er <body...> et le dernier </body>
+    Dim posBody As Long, posGt As Long, posFin As Long
+    posBody = InStr(1, s, "<body", vbTextCompare)
+    If posBody > 0 Then
+        posGt = InStr(posBody, s, ">")
+        If posGt > 0 Then
+            posFin = InStrRev(s, "</body>", -1, vbTextCompare)
+            If posFin > posGt Then
+                ExtractBodyContent = Mid$(s, posGt + 1, posFin - posGt - 1)
+            Else
+                ExtractBodyContent = Mid$(s, posGt + 1)
+            End If
+            Exit Function
+        End If
+    End If
+
+    ' 3. Pas de <body> : retirer balises html ouvrantes/fermantes residuelles
+    s = RemoveTag(s, "<html")
+    s = Replace(s, "</html>", "", , , vbTextCompare)
+    s = RemoveTag(s, "<body")
+    s = Replace(s, "</body>", "", , , vbTextCompare)
+    ExtractBodyContent = s
+End Function
+
+'=============================================================================
+' RemoveBlocks : supprime tous les blocs <openTag ...>...</closeTag>.
+' Insensible a la casse. Utilise pour retirer les <head>...</head>.
+'=============================================================================
+Private Function RemoveBlocks(ByVal s As String, ByVal openTag As String, _
+                              ByVal closeTag As String) As String
+    On Error Resume Next
+    Dim guard As Long
+    Do
+        guard = guard + 1
+        If guard > 50 Then Exit Do          ' securite anti-boucle
+        Dim p1 As Long: p1 = InStr(1, s, openTag, vbTextCompare)
+        If p1 = 0 Then Exit Do
+        Dim p2 As Long: p2 = InStr(p1, s, closeTag, vbTextCompare)
+        If p2 = 0 Then
+            ' Tag ouvrant sans fermant : retirer juste la balise ouvrante
+            s = RemoveTag(s, openTag)
+            Exit Do
+        End If
+        s = Left$(s, p1 - 1) & Mid$(s, p2 + Len(closeTag))
+    Loop
+    RemoveBlocks = s
+End Function
+
+'=============================================================================
+' RemoveTag : supprime la 1ere balise <tag ...> (jusqu'au > suivant).
+'=============================================================================
+Private Function RemoveTag(ByVal s As String, ByVal tag As String) As String
+    On Error Resume Next
+    Dim p1 As Long: p1 = InStr(1, s, tag, vbTextCompare)
+    If p1 = 0 Then
+        RemoveTag = s
+        Exit Function
+    End If
+    Dim p2 As Long: p2 = InStr(p1, s, ">")
+    If p2 = 0 Then
+        RemoveTag = s
+        Exit Function
+    End If
+    RemoveTag = Left$(s, p1 - 1) & Mid$(s, p2 + 1)
+End Function
+
+'=============================================================================
+' HeaderLine : une ligne "Label : valeur" pour l'en-tete HTML.
+'=============================================================================
+Private Function HeaderLine(ByVal lbl As String, ByVal val As String) As String
+    If Len(val) = 0 Then Exit Function
+    HeaderLine = "<div><b>" & lbl & " :</b> " & val & "</div>"
+End Function
+
+Private Function SafeSender(ByVal mail As Object) As String
+    On Error Resume Next
+    Dim s As String
+    s = mail.SenderName
+    If Len(s) = 0 Then s = mail.SenderEmailAddress
+    SafeSender = modCommon.EscapeHTML(s)
+End Function
+
+Private Function SafeTo(ByVal mail As Object) As String
+    On Error Resume Next
+    SafeTo = modCommon.EscapeHTML(mail.To)
+End Function
+
+'=============================================================================
+' OpenFolder : ouvre le dossier dans l'Explorateur Windows.
+'=============================================================================
+Private Sub OpenFolder(ByVal targetFolder As String)
+    On Error Resume Next
+    Dim sh As Object
+    Set sh = CreateObject("WScript.Shell")
+    sh.Run """" & targetFolder & """", 1, False
+End Sub

@@ -1,0 +1,957 @@
+Option Explicit
+
+'=============================================================================
+' modFolderExport (v1.1)
+' v1.1 (2026-12-07) : choix de ce qu'on exporte. Une question au lancement :
+'   toutes les boites (0), une ou plusieurs boites (numeros, "1,3"), ou un
+'   dossier choisi dans la fenetre Outlook de choix de dossier (D), avec ses
+'   sous-dossiers. Le dernier dossier exporte peut etre refait sans le
+'   rechoisir (R). Reponse proposee = le choix precedent (au 1er lancement :
+'   la boite du dossier affiche). Un fichier par perimetre (voir Sortie) :
+'   exporter un dossier n'ecrase plus l'export d'une boite. "Toutes les
+'   boites" = toutes celles de la liste (QuickMoveExcludeStores n'est plus
+'   lu). Boite inaccessible signalee dans le bilan.
+' v1.0 (2026-12-07) : creation.
+' Purpose (EN): exports the list of MAIL folders (all mailboxes, chosen
+'   mailboxes, or one folder and its subfolders) to a CSV file, one row per
+'   folder, with the business codes found in each folder name already split
+'   into columns (project code, contract, opportunity). Meant to be compared
+'   in Excel with the project referential (time-tracking workbook).
+'   READ-ONLY: nothing is modified in Outlook.
+'
+' FR : exporte la liste des dossiers de MAILS (toutes les boites, les boites
+'   choisies, ou un dossier et ses sous-dossiers) dans un fichier CSV, une
+'   ligne par dossier, avec les codes trouves dans le nom de chaque dossier
+'   deja ranges en colonnes (code projet, contrat, opportunite). Sert a
+'   comparer l'arborescence Outlook avec le referentiel des projets dans
+'   Excel. LECTURE SEULE : rien n'est modifie dans Outlook.
+'
+' Point d'entree : ExportOutlookFolders (ruban / Alt+F8). Une question :
+'   0 = toutes les boites ; 1, 2... = une boite ("1,3" = plusieurs) ;
+'   D = un dossier a choisir (fenetre Outlook), avec ses sous-dossiers ;
+'   R = le dernier dossier exporte. Vide ou Annuler = rien n'est fait.
+'   (Language=EN : F a la place de D.)
+' Sortie : <outil>\Sorties\, UTF-8 avec BOM, ";". Un fichier par perimetre,
+'   REMPLACE a chaque export du meme perimetre (un lien Excel vers le fichier
+'   reste valable d'un export a l'autre) :
+'     toutes les boites -> Outlook_folders.csv
+'     une boite         -> Outlook_folders_<nom de la boite>.csv
+'     plusieurs boites  -> Outlook_folders_selection.csv
+'     un dossier        -> Outlook_folders_<nom du dossier>.csv
+'
+' Colonnes (en-tetes selon Language) :
+'   Boite ; Chemin ; Parent ; Dossier ; <ProjectPrefix> ; Contrat ;
+'   Opportunite ; Libelle ; A verifier ; Chemin Outlook
+'   - Chemin         : chemin lisible sans la boite, segments separes par
+'                      " > " (meme ecriture que les listes de QuickMove),
+'                      toujours depuis le haut de la boite, meme pour
+'                      l'export d'un seul dossier.
+'   - Parent         : nom du dossier juste au-dessus (vide au 1er niveau).
+'   - <ProjectPrefix>: codes projet du NOM du dossier (ProjectCodeLength
+'                      chiffres, ni chiffre avant ni chiffre apres), separes
+'                      par un espace s'il y en a plusieurs. L'en-tete est la
+'                      valeur de ProjectPrefix.
+'   - Contrat        : AAAA_NNNNN (ContractNumberLength chiffres), ecrit avec
+'                      "_" meme si le dossier porte un "-".
+'   - Opportunite    : 20AA_<type>_NNNN (OpportunityTypes,
+'                      OpportunityNumberLength), ecrit avec "_".
+'   - Libelle        : nom du dossier sans ses codes.
+'   - A verifier     : nombre qui est PEUT-ETRE un code projet, laisse dans
+'                      le libelle et pas compte comme code :
+'                      (a) annee possible (entre YearExclusionMin et
+'                          YearExclusionMax), sauf apres le prefixe projet
+'                          (ex. "DOSS2026" = code) ;
+'                      (b) nombre d'un chiffre de moins que ProjectCodeLength
+'                          place en tout debut de nom (ex. "874 - Nom" :
+'                          ancien code ecrit sans son zero ?).
+'   - Chemin Outlook : chemin technique (\\Boite\Dossier\...), celui
+'                      qu'attend modFolderRename.RenameProjectFoldersFromCSV.
+'
+' Perimetre : les dossiers publics ne sont jamais proposes. "Elements
+'   supprimes" est exclu de l'export d'une boite (un dossier choisi a la main
+'   dans la corbeille est exporte). Choisir le haut d'une boite dans la
+'   fenetre de choix revient a exporter cette boite. Parcours direct des
+'   dossiers, sans passer par l'index de QuickMove : la liste est toujours a
+'   jour et l'index n'est pas touche. Les dossiers qui ne sont pas des
+'   dossiers de mails (calendriers, contacts, taches...) ne sont pas listes,
+'   mais leurs sous-dossiers de mails le sont.
+'
+' Memoire du dernier choix : registre HKCU, Toolkit\FolderExport (LastKind,
+'   LastStores, LastFolderEntryID, LastFolderStoreID, LastFolderLabel).
+'   Ecrite seulement apres un export reussi.
+'
+' Regles de lecture d'un nom (ParseFolderName, publique, sans expression
+'   reguliere) : on lit les suites de chiffres de gauche a droite ;
+'   1) 4 chiffres + "_" ou "-" + type + "_" ou "-" + numero = opportunite ;
+'   2) 4 chiffres commencant par 19 ou 20 + "_" ou "-" + numero = contrat ;
+'   3) sinon, une suite de ProjectCodeLength chiffres = code projet ;
+'   4) une suite d'un chiffre de moins = code projet si elle suit le prefixe
+'      projet ("DOSS874"), "a verifier" si elle commence le nom.
+'   Les autres suites de chiffres restent dans le libelle.
+'
+' Dependances : modConfig (MacroVBADir, ProjectPrefix, ProjectCodeLength,
+'   ContractNumberLength, OpportunityTypes, OpportunityNumberLength,
+'   YearExclusionMin/Max, T), modContactCommon (WriteUtf8), modCommon
+'   (TickMs, ElapsedMs, SanitizeFileName), modStoreContext (CurrentStore),
+'   modUi (AskTextEx, Inform, Fail), modDebugLog.
+'=============================================================================
+
+Private Const MOD_NAME As String = "FolderExp"
+Private Const MOD_VERSION As String = "v1.1 - 2026-12-07"
+
+Private Const EXPORT_BASE As String = "Outlook_folders"
+Private Const EXPORT_EXT As String = ".csv"
+Private Const MULTI_FILE_KEY As String = "selection"
+Private Const FILE_KEY_MAX As Long = 60
+Private Const CSV_SEP As String = ";"
+Private Const PATH_SEP As String = " > "
+' Separateurs retires au debut et a la fin du libelle
+Private Const SEP_CHARS As String = " _-,/"
+Private Const MAX_DEPTH As Long = 40
+Private Const MAIL_ITEM_TYPE As Long = 0          ' olMailItem
+Private Const PUBLIC_STORE_TYPE As Long = 2       ' olExchangePublicFolder
+' La question tient dans une boite de saisie (coupee vers 1 000 caracteres)
+Private Const LIST_MAX_CHARS As Long = 500
+Private Const LABEL_MAX_CHARS As Long = 90
+
+' Perimetres
+Private Const KIND_ALL As String = "ALL"
+Private Const KIND_STORES As String = "STORES"
+Private Const KIND_FOLDER As String = "FOLDER"
+
+' Memoire du dernier choix (HKCU)
+Private Const REG_APP As String = "Toolkit"
+Private Const REG_SECTION As String = "FolderExport"
+Private Const REG_KIND As String = "LastKind"
+Private Const REG_STORES As String = "LastStores"
+Private Const REG_FLD_EID As String = "LastFolderEntryID"
+Private Const REG_FLD_SID As String = "LastFolderStoreID"
+Private Const REG_FLD_LABEL As String = "LastFolderLabel"
+
+' Etat d'un export (remis a zero a chaque lancement)
+Private mLines() As String
+Private mLineCount As Long
+Private mWithCode As Long
+
+'=============================================================================
+' Version (lue par modMaintenance)
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'=============================================================================
+' ExportOutlookFolders - point d'entree (ruban / Alt+F8).
+' Demande quoi exporter, parcourt, ecrit le CSV, affiche un bilan.
+' Lecture seule.
+'=============================================================================
+Public Sub ExportOutlookFolders()
+    Dim ns As Object, st As Object, fld As Object
+    Dim stores As Collection, picked As Collection
+    Dim kind As String, scopeLabel As String, fileKey As String
+    Dim csvPath As String, titleTxt As String, msg As String
+    Dim nbStores As Long, nbFailed As Long
+    Dim startMs As Double
+    Dim errNo As Long, errDesc As String
+
+    titleTxt = UiTitle()
+    On Error GoTo ErrHandler
+
+    Set ns = Application.GetNamespace("MAPI")
+    Set stores = ListStores(ns)
+    If stores.Count = 0 Then
+        modUi.Inform T("Aucune bo~ite trouv~ee.", "No mailbox found."), titleTxt, vbExclamation
+        Exit Sub
+    End If
+
+    ' --- Quoi exporter ? (Annuler ou vide = on ne fait rien) ---------------
+    If Not AskScope(ns, stores, kind, picked, fld) Then Exit Sub
+
+    ' --- Parcours -----------------------------------------------------------
+    startMs = modCommon.TickMs()
+    mLineCount = 0
+    mWithCode = 0
+    ReDim mLines(0 To 2000)
+    mLines(0) = HeaderLine()
+
+    If kind = KIND_FOLDER Then
+        WalkOneFolder fld, scopeLabel, fileKey
+    Else
+        For Each st In picked
+            If WalkStore(st) Then
+                nbStores = nbStores + 1
+            Else
+                nbFailed = nbFailed + 1
+            End If
+        Next st
+        If kind = KIND_ALL Then
+            scopeLabel = T("Toutes les bo~ites", "All mailboxes")
+            fileKey = ""
+        ElseIf picked.Count = 1 Then
+            scopeLabel = StoreName(picked.Item(1))
+            fileKey = scopeLabel
+        Else
+            scopeLabel = picked.Count & T(" bo~ites", " mailboxes")
+            fileKey = MULTI_FILE_KEY
+        End If
+    End If
+
+    If mLineCount = 0 Then
+        msg = T("Aucun dossier de mails trouv~e.", "No mail folder found.")
+        If nbFailed > 0 Then msg = msg & vbCrLf & FailedNote(nbFailed)
+        modUi.Inform scopeLabel & vbCrLf & msg, titleTxt, vbExclamation
+        GoTo CleanUp
+    End If
+
+    ' --- Fichier ------------------------------------------------------------
+    csvPath = modConfig.MacroVBADir() & "\" & ExportFileName(fileKey)
+    ReDim Preserve mLines(0 To mLineCount)
+    If Not modContactCommon.WriteUtf8(csvPath, Join(mLines, vbCrLf) & vbCrLf) Then
+        modUi.Fail T("Fichier non ~ecrit (encore ouvert dans Excel ?) :", _
+                     "File not written (still open in Excel?):") & vbCrLf & csvPath, titleTxt
+        GoTo CleanUp
+    End If
+
+    RememberScope kind, picked, fld, scopeLabel
+
+    modDebugLog.DInfo MOD_NAME, kind & " [" & scopeLabel & "] : " & mLineCount & _
+        " dossiers (" & mWithCode & " avec code, " & nbStores & " boite(s) lue(s), " & _
+        nbFailed & " inaccessible(s)) -> " & csvPath & " en " & _
+        Format$(modCommon.ElapsedMs(startMs) / 1000, "0.0") & " s"
+
+    msg = scopeLabel & vbCrLf & _
+          mLineCount & T(" dossiers export~es, dont ", " folders exported, ") & _
+          mWithCode & T(" avec un code :", " with a code:") & vbCrLf & csvPath
+    If nbFailed > 0 Then msg = msg & vbCrLf & vbCrLf & FailedNote(nbFailed)
+    modUi.Inform msg, titleTxt
+
+CleanUp:
+    Erase mLines
+    Exit Sub
+
+ErrHandler:
+    errNo = Err.Number
+    errDesc = Err.Description
+    On Error Resume Next
+    Erase mLines
+    modDebugLog.DError MOD_NAME, "ExportOutlookFolders err " & errNo & " - " & errDesc
+    modUi.Fail T("Erreur pendant l'export : ", "Error during export: ") & errDesc, titleTxt
+End Sub
+
+'=============================================================================
+' ParseFolderName (publique : reutilisable et testable seule)
+' Range les codes d'un nom de dossier. Les listes de codes sont separees par
+' un espace, sans doublon, dans l'ordre du nom. Voir les regles en en-tete.
+'=============================================================================
+Public Sub ParseFolderName(ByVal folderName As String, ByRef projCodes As String, _
+                           ByRef contracts As String, ByRef opps As String, _
+                           ByRef label As String, ByRef toCheck As String)
+    Dim work As String, runTxt As String, code As String, prefix As String
+    Dim nameLen As Long, pos As Long, runLen As Long, spanLen As Long
+    Dim codeLen As Long, ctrLen As Long, oppLen As Long
+    Dim yMin As Long, yMax As Long, prefStart As Long, nbRemoved As Long
+    Dim runVal As Double
+
+    projCodes = ""
+    contracts = ""
+    opps = ""
+    toCheck = ""
+    label = folderName
+
+    codeLen = modConfig.ProjectCodeLength()
+    ctrLen = modConfig.ContractNumberLength()
+    oppLen = modConfig.OpportunityNumberLength()
+    yMin = modConfig.YearExclusionMin()
+    yMax = modConfig.YearExclusionMax()
+    prefix = Trim$(modConfig.ProjectPrefix())
+
+    work = folderName          ' copie ou chaque code range est remplace par des espaces
+    nameLen = Len(folderName)
+    pos = 1
+    Do While pos <= nameLen
+        If Not IsDigitAt(folderName, pos) Then
+            pos = pos + 1
+        Else
+            runLen = DigitRunLen(folderName, pos)
+            spanLen = 0
+            code = ""
+            If runLen = 4 Then                 ' annee possible : opportunite, sinon contrat
+                spanLen = MatchOpportunity(folderName, pos, oppLen, code)
+                If spanLen > 0 Then
+                    AppendCode opps, code
+                Else
+                    spanLen = MatchContract(folderName, pos, ctrLen, code)
+                    If spanLen > 0 Then AppendCode contracts, code
+                End If
+            End If
+
+            If spanLen > 0 Then
+                work = BlankOut(work, pos, spanLen)
+                nbRemoved = nbRemoved + 1
+                pos = pos + spanLen
+            Else
+                If runLen = codeLen Then
+                    runTxt = Mid$(folderName, pos, runLen)
+                    runVal = Val(runTxt)
+                    prefStart = PrefixStart(folderName, pos, prefix)
+                    If prefStart = 0 And runVal >= yMin And runVal <= yMax Then
+                        AppendCode toCheck, runTxt     ' annee possible : reste dans le libelle
+                    Else
+                        AppendCode projCodes, runTxt
+                        If prefStart = 0 Then prefStart = pos
+                        work = BlankOut(work, prefStart, pos + runLen - prefStart)
+                        nbRemoved = nbRemoved + 1
+                    End If
+                ElseIf runLen = codeLen - 1 And runLen > 0 Then
+                    ' un chiffre de moins qu'un code : code apres le prefixe,
+                    ' "a verifier" en tout debut de nom
+                    runTxt = Mid$(folderName, pos, runLen)
+                    prefStart = PrefixStart(folderName, pos, prefix)
+                    If prefStart > 0 Then
+                        AppendCode projCodes, runTxt
+                        work = BlankOut(work, prefStart, pos + runLen - prefStart)
+                        nbRemoved = nbRemoved + 1
+                    ElseIf pos = 1 And IsBoundaryAt(folderName, pos + runLen) Then
+                        AppendCode toCheck, runTxt
+                    End If
+                End If
+                pos = pos + runLen
+            End If
+        End If
+    Loop
+
+    If nbRemoved > 0 Then label = CleanLabel(work)
+End Sub
+
+'=============================================================================
+' Choix du perimetre
+'=============================================================================
+Private Function UiTitle() As String
+    UiTitle = T("Export des dossiers Outlook", "Outlook folder export")
+End Function
+
+Private Function FailedNote(ByVal nbFailed As Long) As String
+    FailedNote = nbFailed & T(" bo~ite(s) inaccessible(s) : voir le journal.", _
+                              " mailbox(es) unreachable: see the log.")
+End Function
+
+' Boites proposees : toutes sauf les dossiers publics. L'ordre de cette liste
+' donne les numeros de la question.
+Private Function ListStores(ByVal ns As Object) As Collection
+    Dim res As Collection, st As Object
+    Dim stType As Long
+
+    Set res = New Collection
+    For Each st In ns.Stores
+        stType = -1
+        On Error Resume Next
+        stType = st.ExchangeStoreType
+        On Error GoTo 0
+        If stType <> PUBLIC_STORE_TYPE Then res.Add st
+    Next st
+    Set ListStores = res
+End Function
+
+Private Function StoreName(ByVal st As Object) As String
+    On Error Resume Next
+    StoreName = ""
+    StoreName = CStr(st.DisplayName)
+End Function
+
+' Pose la question et traduit la reponse. True = un perimetre est choisi :
+'   kind = KIND_ALL / KIND_STORES -> picked = boites a parcourir ;
+'   kind = KIND_FOLDER            -> fld = dossier a parcourir.
+' False = vide, Annuler (question ou fenetre de choix) : ne rien faire.
+' Une reponse incomprise repose la question (pas besoin de relancer).
+Private Function AskScope(ByVal ns As Object, ByVal stores As Collection, _
+                          ByRef kind As String, ByRef picked As Collection, _
+                          ByRef fld As Object) As Boolean
+    Dim prompt As String, answer As String, defVal As String, lastLabel As String
+    Dim keyFolder As String, keyRepeat As String
+    Dim cancelled As Boolean, hasLast As Boolean
+
+    AskScope = False
+    keyFolder = UCase$(T("D", "F"))
+    keyRepeat = "R"
+    lastLabel = RegGet(REG_FLD_LABEL)
+    hasLast = (Len(RegGet(REG_FLD_EID)) > 0 And Len(lastLabel) > 0)
+    prompt = ScopePrompt(stores, keyFolder, keyRepeat, hasLast, lastLabel)
+    defVal = DefaultAnswer(stores, keyRepeat, hasLast)
+
+    Do
+        answer = UCase$(Trim$(modUi.AskTextEx(prompt, UiTitle(), cancelled, defVal)))
+        If cancelled Or Len(answer) = 0 Then Exit Function
+
+        kind = ""
+        Set picked = Nothing
+        Set fld = Nothing
+        If answer = keyFolder Then
+            Set fld = BrowseFolder(ns)
+            If fld Is Nothing Then Exit Function
+        ElseIf answer = keyRepeat And hasLast Then
+            Set fld = LastFolder(ns)
+            If fld Is Nothing Then
+                modUi.Fail T("Le dernier dossier export~e est introuvable " & _
+                             "(d~eplac~e ou supprim~e ?). Choisissez-le ~a nouveau.", _
+                             "The last exported folder cannot be found " & _
+                             "(moved or deleted?). Please pick it again."), UiTitle()
+                Set fld = BrowseFolder(ns)
+                If fld Is Nothing Then Exit Function
+            End If
+        ElseIf answer = "0" Then
+            kind = KIND_ALL
+            Set picked = stores
+        Else
+            Set picked = ParseStoreNumbers(answer, stores)
+            If Not picked Is Nothing Then kind = KIND_STORES
+        End If
+
+        If Not fld Is Nothing Then
+            If IsStoreRoot(fld) Then
+                ' le haut d'une boite a ete choisi : c'est un export de boite
+                Set picked = New Collection
+                picked.Add fld.Store
+                Set fld = Nothing
+                kind = KIND_STORES
+            Else
+                kind = KIND_FOLDER
+            End If
+        End If
+
+        If Len(kind) > 0 Then
+            AskScope = True
+            Exit Function
+        End If
+        modUi.Inform T("Choix invalide.", "Invalid choice."), UiTitle(), vbExclamation
+    Loop
+End Function
+
+' Texte de la question. La liste des boites est bornee (LIST_MAX_CHARS) :
+' au-dela, les boites restantes sont annoncees par leurs numeros.
+Private Function ScopePrompt(ByVal stores As Collection, ByVal keyFolder As String, _
+                             ByVal keyRepeat As String, ByVal hasLast As Boolean, _
+                             ByVal lastLabel As String) As String
+    Dim listTxt As String, res As String
+    Dim i As Long, shown As Long
+
+    For i = 1 To stores.Count
+        If Len(listTxt) > LIST_MAX_CHARS Then Exit For
+        listTxt = listTxt & i & " - " & StoreName(stores.Item(i)) & vbCrLf
+        shown = i
+    Next i
+    If shown < stores.Count Then
+        listTxt = listTxt & "... " & (shown + 1) & T(" ~a ", " to ") & stores.Count & _
+                  T(" : autres bo~ites", ": other mailboxes") & vbCrLf
+    End If
+
+    res = T("Exporter l'arborescence de :", "Export the folder tree of:") & vbCrLf & vbCrLf & _
+          "0 - " & T("Toutes les bo~ites", "All mailboxes") & vbCrLf & listTxt & _
+          keyFolder & " - " & T("Un dossier ~a choisir, avec ses sous-dossiers", _
+                                "A folder to pick, with its subfolders") & vbCrLf
+    If hasLast Then
+        res = res & keyRepeat & " - " & T("Le dernier dossier export~e : ", _
+                                          "The last exported folder: ") & _
+              Left$(lastLabel, LABEL_MAX_CHARS) & vbCrLf
+    End If
+    res = res & vbCrLf & T("Plusieurs bo~ites : num~eros s~epar~es par des virgules (1,3).", _
+                           "Several mailboxes: comma-separated numbers (1,3).")
+    ScopePrompt = res
+End Function
+
+' Reponse proposee : le choix precedent ; au 1er lancement (ou si les boites
+' memorisees n'existent plus), la boite du dossier affiche ; a defaut, 0.
+Private Function DefaultAnswer(ByVal stores As Collection, ByVal keyRepeat As String, _
+                               ByVal hasLast As Boolean) As String
+    Dim lastKind As String, lastNames As String, stName As String, res As String
+    Dim i As Long
+
+    lastKind = RegGet(REG_KIND)
+    If lastKind = KIND_ALL Then
+        res = "0"
+    ElseIf lastKind = KIND_FOLDER Then
+        If hasLast Then res = keyRepeat
+    ElseIf lastKind = KIND_STORES Then
+        lastNames = "|" & LCase$(RegGet(REG_STORES)) & "|"
+        For i = 1 To stores.Count
+            stName = LCase$(StoreName(stores.Item(i)))
+            If Len(stName) > 0 Then
+                If InStr(1, lastNames, "|" & stName & "|") > 0 Then
+                    If Len(res) > 0 Then res = res & ","
+                    res = res & i
+                End If
+            End If
+        Next i
+    End If
+
+    If Len(res) = 0 Then
+        stName = LCase$(StoreName(modStoreContext.CurrentStore()))
+        If Len(stName) > 0 Then
+            For i = 1 To stores.Count
+                If LCase$(StoreName(stores.Item(i))) = stName Then
+                    res = CStr(i)
+                    Exit For
+                End If
+            Next i
+        End If
+    End If
+    If Len(res) = 0 Then res = "0"
+    DefaultAnswer = res
+End Function
+
+' "2" ou "1,3" (";" et espaces acceptes) -> boites correspondantes, sans
+' doublon, dans l'ordre tape. Nothing si un element n'est pas un numero de
+' la liste.
+Private Function ParseStoreNumbers(ByVal answer As String, ByVal stores As Collection) As Collection
+    Dim parts() As String, res As Collection
+    Dim tok As String, seen As String
+    Dim i As Long, num As Long
+
+    Set ParseStoreNumbers = Nothing
+    Set res = New Collection
+    parts = Split(Replace(Replace(answer, ";", ","), " ", ""), ",")
+    For i = LBound(parts) To UBound(parts)
+        tok = parts(i)
+        If Len(tok) > 0 Then
+            If Len(tok) > 4 Then Exit Function
+            If DigitRunLen(tok, 1) <> Len(tok) Then Exit Function
+            num = CLng(tok)
+            If num < 1 Or num > stores.Count Then Exit Function
+            If InStr(1, seen, "|" & num & "|") = 0 Then
+                res.Add stores.Item(num)
+                seen = seen & "|" & num & "|"
+            End If
+        End If
+    Next i
+    If res.Count > 0 Then Set ParseStoreNumbers = res
+End Function
+
+' Fenetre Outlook de choix de dossier. Nothing = Annuler (ou fenetre qui ne
+' s'ouvre pas : message + journal).
+Private Function BrowseFolder(ByVal ns As Object) As Object
+    Dim errNo As Long, errDesc As String
+
+    On Error Resume Next
+    Err.Clear
+    Set BrowseFolder = ns.PickFolder
+    errNo = Err.Number
+    errDesc = Err.Description
+    On Error GoTo 0
+    If errNo <> 0 Then
+        Set BrowseFolder = Nothing
+        modDebugLog.DError MOD_NAME, "PickFolder err " & errNo & " - " & errDesc
+        modUi.Fail T("La fen~xtre de choix de dossier n'a pas pu s'ouvrir : ", _
+                     "The folder picker could not open: ") & errDesc, UiTitle()
+    End If
+End Function
+
+' Dernier dossier exporte (Nothing s'il n'existe plus)
+Private Function LastFolder(ByVal ns As Object) As Object
+    On Error Resume Next
+    Set LastFolder = Nothing
+    Set LastFolder = ns.GetFolderFromID(RegGet(REG_FLD_EID), RegGet(REG_FLD_SID))
+End Function
+
+' Memorise le choix (apres un export reussi seulement). Le dernier DOSSIER
+' reste memorise meme si l'export suivant porte sur une boite : R reste
+' propose.
+Private Sub RememberScope(ByVal kind As String, ByVal picked As Collection, _
+                          ByVal fld As Object, ByVal scopeLabel As String)
+    Dim st As Object, stNames As String
+
+    On Error Resume Next
+    RegSet REG_KIND, kind
+    If kind = KIND_STORES Then
+        For Each st In picked
+            If Len(stNames) > 0 Then stNames = stNames & "|"
+            stNames = stNames & StoreName(st)
+        Next st
+        RegSet REG_STORES, stNames
+    ElseIf kind = KIND_FOLDER Then
+        RegSet REG_FLD_EID, CStr(fld.EntryID)
+        RegSet REG_FLD_SID, CStr(fld.StoreID)
+        RegSet REG_FLD_LABEL, scopeLabel
+    End If
+End Sub
+
+Private Function RegGet(ByVal keyName As String) As String
+    On Error Resume Next
+    RegGet = ""
+    RegGet = GetSetting(REG_APP, REG_SECTION, keyName, "")
+End Function
+
+Private Sub RegSet(ByVal keyName As String, ByVal newValue As String)
+    On Error Resume Next
+    SaveSetting REG_APP, REG_SECTION, keyName, newValue
+End Sub
+
+' Nom du fichier selon le perimetre ("" = toutes les boites)
+Private Function ExportFileName(ByVal fileKey As String) As String
+    Dim fileBase As String
+
+    fileBase = modCommon.SanitizeFileName(fileKey)
+    If Len(fileBase) > FILE_KEY_MAX Then fileBase = Trim$(Left$(fileBase, FILE_KEY_MAX))
+    If Len(fileBase) = 0 Then
+        ExportFileName = EXPORT_BASE & EXPORT_EXT
+    Else
+        ExportFileName = EXPORT_BASE & "_" & fileBase & EXPORT_EXT
+    End If
+End Function
+
+'=============================================================================
+' Parcours
+'=============================================================================
+' Une boite entiere. False si la boite est inaccessible (journal).
+Private Function WalkStore(ByVal st As Object) As Boolean
+    Dim rootFld As Object, delEID As String
+
+    WalkStore = False
+    On Error Resume Next
+    delEID = st.GetDefaultFolder(olFolderDeletedItems).EntryID
+    Set rootFld = st.GetRootFolder
+    On Error GoTo 0
+    If rootFld Is Nothing Then
+        modDebugLog.DError MOD_NAME, "Boite inaccessible : " & StoreName(st)
+        Exit Function
+    End If
+    WalkFolders rootFld, "", "", StoreName(st), delEID, 1
+    WalkStore = True
+End Function
+
+' Un dossier (qui n'est pas le haut d'une boite) et tous ses sous-dossiers.
+' Renvoie le chemin du dossier (bilan, memoire) et son nom (nom du fichier).
+Private Sub WalkOneFolder(ByVal fld As Object, ByRef scopeLabel As String, _
+                          ByRef fileKey As String)
+    Dim stName As String, fldName As String, fullPath As String
+    Dim parentName As String, nativePath As String
+    Dim itemType As Long, depth As Long
+
+    On Error Resume Next
+    stName = StoreName(fld.Store)
+    fldName = fld.Name
+    fullPath = PathFromRoot(fld, parentName, depth)
+    itemType = MAIL_ITEM_TYPE
+    itemType = fld.DefaultItemType
+    If itemType = MAIL_ITEM_TYPE Then
+        nativePath = fld.FolderPath
+        AddRow stName, fullPath, parentName, fldName, nativePath
+    End If
+    WalkFolders fld, fullPath, fldName, stName, "", depth + 1
+    scopeLabel = fullPath
+    fileKey = fldName
+End Sub
+
+' Chemin "A > B > C" d'un dossier depuis le haut de sa boite, construit avec
+' les noms des dossiers parents (memes noms que le parcours). Donne aussi le
+' nom du parent direct ("" au 1er niveau) et le niveau (1 = 1er niveau).
+Private Function PathFromRoot(ByVal fld As Object, ByRef parentName As String, _
+                              ByRef depth As Long) As String
+    Dim cur As Object, par As Object
+    Dim res As String, parName As String
+    Dim guard As Long
+
+    On Error Resume Next
+    parentName = ""
+    depth = 1
+    res = fld.Name
+    Set cur = fld
+    For guard = 1 To MAX_DEPTH
+        Set par = Nothing
+        Set par = cur.Parent
+        If par Is Nothing Then Exit For
+        If IsStoreRoot(par) Then Exit For
+        parName = ""
+        parName = par.Name
+        If depth = 1 Then parentName = parName
+        res = parName & PATH_SEP & res
+        depth = depth + 1
+        Set cur = par
+    Next guard
+    PathFromRoot = res
+End Function
+
+' True si le dossier est le haut d'une boite : son parent n'est pas un
+' dossier (pas d'identifiant de dossier).
+Private Function IsStoreRoot(ByVal fld As Object) As Boolean
+    Dim par As Object, eid As String
+
+    On Error Resume Next
+    IsStoreRoot = True
+    Set par = fld.Parent
+    If par Is Nothing Then Exit Function
+    eid = ""
+    eid = par.EntryID
+    IsStoreRoot = (Len(eid) = 0)
+End Function
+
+' Sous-dossiers d'un dossier (recursif)
+Private Sub WalkFolders(ByVal parentFld As Object, ByVal parentPath As String, _
+                        ByVal parentName As String, ByVal storeName As String, _
+                        ByVal delEID As String, ByVal depth As Long)
+    Dim subs As Object, fld As Object
+    Dim nbSubs As Long, i As Long, itemType As Long
+    Dim fldName As String, fldPath As String, nativePath As String, eid As String
+    Dim skipIt As Boolean
+
+    If depth > MAX_DEPTH Then Exit Sub
+    On Error Resume Next
+    ' Collection evaluee UNE fois par niveau (meme regle que QuickMove)
+    Set subs = parentFld.Folders
+    nbSubs = 0
+    nbSubs = subs.Count
+    For i = 1 To nbSubs
+        ' Sous On Error Resume Next, un Set qui echoue garde l'objet d'avant :
+        ' repartir de Nothing a chaque tour.
+        Set fld = Nothing
+        Set fld = subs.Item(i)
+        If Not fld Is Nothing Then
+            ' "Elements supprimes" : toujours au 1er niveau de la boite
+            skipIt = False
+            If depth = 1 And Len(delEID) > 0 Then
+                eid = ""
+                eid = fld.EntryID
+                If eid = delEID Then skipIt = True
+            End If
+            If Not skipIt Then
+                fldName = ""
+                fldName = fld.Name
+                If Len(parentPath) = 0 Then
+                    fldPath = fldName
+                Else
+                    fldPath = parentPath & PATH_SEP & fldName
+                End If
+                itemType = MAIL_ITEM_TYPE
+                itemType = fld.DefaultItemType
+                If itemType = MAIL_ITEM_TYPE Then
+                    nativePath = ""
+                    nativePath = fld.FolderPath
+                    AddRow storeName, fldPath, parentName, fldName, nativePath
+                End If
+                WalkFolders fld, fldPath, fldName, storeName, delEID, depth + 1
+            End If
+        End If
+    Next i
+End Sub
+
+' Ajoute une ligne au fichier. Une erreur d'analyse du nom n'ecarte pas le
+' dossier : il est liste sans codes, et l'erreur va au journal.
+Private Sub AddRow(ByVal storeName As String, ByVal fldPath As String, _
+                   ByVal parentName As String, ByVal fldName As String, _
+                   ByVal nativePath As String)
+    Dim projCodes As String, contracts As String, opps As String
+    Dim label As String, toCheck As String
+
+    On Error Resume Next
+    Err.Clear
+    ParseFolderName fldName, projCodes, contracts, opps, label, toCheck
+    If Err.Number <> 0 Then
+        modDebugLog.DError MOD_NAME, "Analyse du nom '" & fldName & "' : err " & _
+            Err.Number & " - " & Err.Description
+        Err.Clear
+        projCodes = ""
+        contracts = ""
+        opps = ""
+        toCheck = ""
+        label = fldName
+    End If
+    On Error GoTo 0
+
+    mLineCount = mLineCount + 1
+    If mLineCount > UBound(mLines) Then
+        ReDim Preserve mLines(0 To mLineCount + 1000)
+    End If
+    mLines(mLineCount) = CsvCell(storeName) & CSV_SEP & CsvCell(fldPath) & CSV_SEP & _
+                         CsvCell(parentName) & CSV_SEP & CsvCell(fldName) & CSV_SEP & _
+                         CsvCell(projCodes) & CSV_SEP & CsvCell(contracts) & CSV_SEP & _
+                         CsvCell(opps) & CSV_SEP & CsvCell(label) & CSV_SEP & _
+                         CsvCell(toCheck) & CSV_SEP & CsvCell(nativePath)
+    If Len(projCodes) + Len(contracts) + Len(opps) > 0 Then mWithCode = mWithCode + 1
+End Sub
+
+Private Function HeaderLine() As String
+    Dim prefix As String
+    prefix = Trim$(modConfig.ProjectPrefix())
+    If Len(prefix) = 0 Then prefix = T("Projet", "Project")
+    HeaderLine = T("Bo~ite", "Mailbox") & CSV_SEP & T("Chemin", "Path") & CSV_SEP & _
+                 "Parent" & CSV_SEP & T("Dossier", "Folder") & CSV_SEP & _
+                 CsvCell(prefix) & CSV_SEP & T("Contrat", "Contract") & CSV_SEP & _
+                 T("Opportunit~e", "Opportunity") & CSV_SEP & T("Libell~e", "Label") & CSV_SEP & _
+                 T("A v~erifier", "To check") & CSV_SEP & T("Chemin Outlook", "Outlook path")
+End Function
+
+'=============================================================================
+' Helpers de lecture des codes
+'=============================================================================
+' Opportunite a la position pos (debut d'une suite de 4 chiffres) :
+' 20AA + sep + type + sep + numero. Renvoie la longueur lue (0 = non) et le
+' code ecrit avec "_" dans codeOut.
+Private Function MatchOpportunity(ByVal s As String, ByVal pos As Long, _
+                                  ByVal oppLen As Long, ByRef codeOut As String) As Long
+    Dim types() As String, typ As String
+    Dim i As Long, p As Long
+
+    MatchOpportunity = 0
+    codeOut = ""
+    If oppLen < 1 Then Exit Function
+    If Mid$(s, pos, 2) <> "20" Then Exit Function
+    If Not IsCodeSep(Mid$(s, pos + 4, 1)) Then Exit Function
+
+    types = Split(modConfig.OpportunityTypes(), "|")
+    For i = LBound(types) To UBound(types)
+        typ = Trim$(types(i))
+        If Len(typ) > 0 Then
+            If StrComp(Mid$(s, pos + 5, Len(typ)), typ, vbTextCompare) = 0 Then
+                p = pos + 5 + Len(typ)
+                If IsCodeSep(Mid$(s, p, 1)) Then
+                    If DigitRunLen(s, p + 1) = oppLen Then
+                        codeOut = Mid$(s, pos, 4) & "_" & typ & "_" & Mid$(s, p + 1, oppLen)
+                        MatchOpportunity = p + oppLen + 1 - pos
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
+    Next i
+End Function
+
+' Contrat a la position pos (debut d'une suite de 4 chiffres) :
+' 19AA ou 20AA + sep + numero de ctrLen chiffres exactement.
+Private Function MatchContract(ByVal s As String, ByVal pos As Long, _
+                               ByVal ctrLen As Long, ByRef codeOut As String) As Long
+    Dim century As String
+
+    MatchContract = 0
+    codeOut = ""
+    If ctrLen < 1 Then Exit Function
+    century = Mid$(s, pos, 2)
+    If century <> "19" And century <> "20" Then Exit Function
+    If Not IsCodeSep(Mid$(s, pos + 4, 1)) Then Exit Function
+    If DigitRunLen(s, pos + 5) <> ctrLen Then Exit Function
+
+    codeOut = Mid$(s, pos, 4) & "_" & Mid$(s, pos + 5, ctrLen)
+    MatchContract = 5 + ctrLen
+End Function
+
+' Position du prefixe projet colle au code qui commence a pos ("DOSS1234",
+' "DOSS 1234", "DOSS-1234"), 0 s'il n'y en a pas. Le prefixe doit commencer
+' un mot (ni lettre ni chiffre juste avant).
+Private Function PrefixStart(ByVal s As String, ByVal pos As Long, _
+                             ByVal prefix As String) As Long
+    Dim preLen As Long, gap As Long, p As Long
+    Dim ch As String, gapOk As Boolean
+
+    PrefixStart = 0
+    preLen = Len(prefix)
+    If preLen = 0 Then Exit Function
+    For gap = 0 To 1
+        p = pos - gap - preLen
+        If p >= 1 Then
+            gapOk = True
+            If gap = 1 Then
+                ch = Mid$(s, pos - 1, 1)
+                gapOk = (ch = " " Or ch = "-")
+            End If
+            If gapOk Then
+                If StrComp(Mid$(s, p, preLen), prefix, vbTextCompare) = 0 Then
+                    If Not IsAlnumAt(s, p - 1) Then
+                        PrefixStart = p
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
+    Next gap
+End Function
+
+Private Function IsCodeSep(ByVal ch As String) As Boolean
+    IsCodeSep = (ch = "_" Or ch = "-")
+End Function
+
+Private Function IsDigitAt(ByVal s As String, ByVal pos As Long) As Boolean
+    Dim ch As String
+    IsDigitAt = False
+    If pos < 1 Or pos > Len(s) Then Exit Function
+    ch = Mid$(s, pos, 1)
+    IsDigitAt = (ch >= "0" And ch <= "9")
+End Function
+
+Private Function IsAlnumAt(ByVal s As String, ByVal pos As Long) As Boolean
+    Dim ch As String
+    IsAlnumAt = False
+    If pos < 1 Or pos > Len(s) Then Exit Function
+    ch = UCase$(Mid$(s, pos, 1))
+    IsAlnumAt = ((ch >= "0" And ch <= "9") Or (ch >= "A" And ch <= "Z"))
+End Function
+
+' True si pos est apres la fin du texte ou sur un separateur
+Private Function IsBoundaryAt(ByVal s As String, ByVal pos As Long) As Boolean
+    If pos > Len(s) Then
+        IsBoundaryAt = True
+    Else
+        IsBoundaryAt = (InStr(1, SEP_CHARS, Mid$(s, pos, 1)) > 0)
+    End If
+End Function
+
+' Nombre de chiffres consecutifs a partir de pos (0 si pos n'est pas un chiffre)
+Private Function DigitRunLen(ByVal s As String, ByVal pos As Long) As Long
+    Dim k As Long
+    k = pos
+    Do While IsDigitAt(s, k)
+        k = k + 1
+    Loop
+    DigitRunLen = k - pos
+End Function
+
+' Ajoute un code a une liste separee par des espaces, sans doublon
+Private Sub AppendCode(ByRef codeList As String, ByVal code As String)
+    If Len(code) = 0 Then Exit Sub
+    If InStr(1, " " & codeList & " ", " " & code & " ", vbBinaryCompare) > 0 Then Exit Sub
+    If Len(codeList) > 0 Then codeList = codeList & " "
+    codeList = codeList & code
+End Sub
+
+' Remplace nbChars caracteres par des espaces a partir de startPos
+Private Function BlankOut(ByVal s As String, ByVal startPos As Long, _
+                          ByVal nbChars As Long) As String
+    BlankOut = Left$(s, startPos - 1) & Space$(nbChars) & Mid$(s, startPos + nbChars)
+End Function
+
+' Libelle : nom dont les codes ont ete remplaces par des espaces, nettoye
+' (espaces en trop, parentheses vides, tirets orphelins, separateurs de bord)
+Private Function CleanLabel(ByVal s As String) As String
+    s = SingleSpaces(s)
+    s = Replace(s, "( )", "")
+    s = Replace(s, "()", "")
+    s = Replace(s, "[ ]", "")
+    s = Replace(s, "[]", "")
+    s = SingleSpaces(s)
+    Do While InStr(1, s, "- -") > 0
+        s = Replace(s, "- -", "-")
+    Loop
+    Do While Len(s) > 0
+        If InStr(1, SEP_CHARS, Left$(s, 1)) = 0 Then Exit Do
+        s = Mid$(s, 2)
+    Loop
+    Do While Len(s) > 0
+        If InStr(1, SEP_CHARS, Right$(s, 1)) = 0 Then Exit Do
+        s = Left$(s, Len(s) - 1)
+    Loop
+    CleanLabel = s
+End Function
+
+Private Function SingleSpaces(ByVal s As String) As String
+    Do While InStr(1, s, "  ") > 0
+        s = Replace(s, "  ", " ")
+    Loop
+    SingleSpaces = s
+End Function
+
+' Cellule CSV : guillemets si le texte contient ";" , un guillemet ou un saut
+' de ligne ("" = guillemet echappe)
+Private Function CsvCell(ByVal s As String) As String
+    If InStr(1, s, CSV_SEP) > 0 Or InStr(1, s, """") > 0 Or _
+       InStr(1, s, vbCr) > 0 Or InStr(1, s, vbLf) > 0 Then
+        CsvCell = """" & Replace(s, """", """""") & """"
+    Else
+        CsvCell = s
+    End If
+End Function

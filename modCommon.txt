@@ -1,0 +1,292 @@
+Option Explicit
+
+'=============================================================================
+' modCommon v1.4
+' v1.4 (2026-11-16) : audit 11/2026 - F10-05 : mesure du temps ecoule
+'   insensible a la duree d'allumage du PC (TickMs / ElapsedMs, sur
+'   GetTickCount64) et vraie attente courte (SleepMs : Sleep par tranches
+'   + DoEvents, sans faire tourner un coeur a vide).
+' Purpose (EN): shared, STATELESS helper functions used by several modules
+'   (file-name sanitizing, HTML escaping, folder resolution by full path,
+'   protected item-property accessors, elapsed time). No module-level
+'   state, no UI, no event handler.
+'
+' Helpers communs SANS ETAT, partages entre modules. Premiere extraction
+' (revue 2026-06-10) :
+'   SanitizeFileName  (ex modMailExport.SanitizeName)
+'   EscapeHTML        (union modMailExport.EscapeHTML + modNotify.EscapeHtml)
+'   GetFolderByPath   (ex modSnooze.GetFolderByPath)
+'   SafeReceivedTime  (ex modMailExport.SafeReceivedTime, + modFolderScan)
+'   SafeSubject       (ex modMailExport.SafeSubject)
+'   SetStatus         (v1.1 - fix B5 : progression -> log DEBUG)
+'   ExcelAlive        (v1.2 - instance Excel VRAIMENT vivante, anti-fantome)
+'   FormatDaslDate    (v1.3 - date de filtre au format du poste, pack v4)
+'   TickMs / ElapsedMs (v1.4 - compteur 64 bits, ne reboucle jamais)
+'   SleepMs           (v1.4 - attente courte qui rend la main a Windows)
+'
+' PERIMETRE VOLONTAIREMENT LIMITE : les helpers SMTP / categories /
+' IsTechnical restent pour l'instant dans leurs modules consommateurs
+' (modMeetingColor, modMailResponseTracker, modPurgeCategories). Ils seront
+' centralises ici a la prochaine revision de fond de ces modules : un swap
+' de helper seul sur des modules evenementiels hot-path ne justifie pas le
+' risque de regression.
+'
+' REGLES :
+'   - Fonctions pures uniquement, aucune variable module-level.
+'   - Seule dependance applicative : modDebugLog (v1.1, pour SetStatus).
+'     Un helper qui echoue renvoie une valeur neutre ("", Nothing, 0).
+'   - Toute lecture COM est protegee (certains items levent sur certaines
+'     proprietes, ex. ReportItem sur ReceivedTime).
+' (Historique des versions -> CHANGELOG.)
+'=============================================================================
+
+Private Const MOD_NAME As String = "Common"
+Private Const MOD_VERSION As String = "v1.4 - 2026-11-16"
+
+' v1.4 (F10-05) : compteur de millisecondes depuis le demarrage de Windows,
+' sur 64 bits. GetTickCount (32 bits, signe en VBA) devient NEGATIF apres
+' 24,9 jours d'allumage et repasse a zero apres 49,7 jours : toute
+' comparaison de deux valeurs brutes devient fausse (panne des alertes de
+' nouveau mail et de la fenetre calendrier du 09/11/2026). GetTickCount64
+' ne reboucle pas (585 millions d'annees). Projet 64 bits seulement.
+Private Declare PtrSafe Function GetTickCount64 Lib "kernel32" () As LongLong
+Private Declare PtrSafe Sub Sleep Lib "kernel32" (ByVal dwMilliseconds As Long)
+
+' Tranche d'attente de SleepMs : Outlook repond toujours en moins de 50 ms.
+Private Const SLEEP_SLICE_MS As Long = 50
+
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'-----------------------------------------------------------------------------
+' SanitizeFileName
+' Retire les caracteres interdits dans un nom de fichier Windows (remplaces
+' par des espaces), compacte les espaces multiples, Trim final.
+'-----------------------------------------------------------------------------
+Public Function SanitizeFileName(ByVal s As String) As String
+    Dim forbidden As String, i As Long, ch As String, out As String
+    forbidden = "\/:*?""<>|" & vbCr & vbLf & vbTab
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        If InStr(forbidden, ch) > 0 Then
+            out = out & " "
+        Else
+            out = out & ch
+        End If
+    Next i
+    ' Compacter les espaces multiples
+    Do While InStr(out, "  ") > 0
+        out = Replace(out, "  ", " ")
+    Loop
+    SanitizeFileName = Trim$(out)
+End Function
+
+'-----------------------------------------------------------------------------
+' EscapeHTML
+' Echappe & < > " pour injecter du texte brut dans du HTML.
+' Union des deux variantes historiques (modMailExport n'echappait pas le
+' guillemet, modNotify si) : le &quot; supplementaire est inoffensif partout.
+'-----------------------------------------------------------------------------
+Public Function EscapeHTML(ByVal s As String) As String
+    s = Replace(s, "&", "&amp;")
+    s = Replace(s, "<", "&lt;")
+    s = Replace(s, ">", "&gt;")
+    s = Replace(s, """", "&quot;")
+    EscapeHTML = s
+End Function
+
+'-----------------------------------------------------------------------------
+' GetFolderByPath
+' Resout un dossier Outlook depuis son FolderPath complet
+' ("\\Compte\Dossier\Sous-dossier"). Renvoie Nothing si introuvable.
+' (Comportement identique a l'ex-modSnooze.GetFolderByPath.)
+'-----------------------------------------------------------------------------
+Public Function GetFolderByPath(ByVal folderPath As String) As Object
+    Dim ns As Object
+    Dim parts() As String
+    Dim folder As Object
+    Dim i As Long
+
+    Set ns = Application.GetNamespace("MAPI")
+
+    ' Le FolderPath commence par \\NomCompte\Dossier\Sous-dossier :
+    ' supprimer les \\ du debut.
+    Dim cleanPath As String
+    cleanPath = folderPath
+    If Left(cleanPath, 2) = "\\" Then
+        cleanPath = Mid(cleanPath, 3)
+    End If
+
+    parts = Split(cleanPath, "\")
+
+    If UBound(parts) < 0 Then
+        Set GetFolderByPath = Nothing
+        Exit Function
+    End If
+
+    ' Trouver le store racine
+    On Error Resume Next
+    Set folder = ns.Folders(parts(0))
+    If folder Is Nothing Then
+        Set GetFolderByPath = Nothing
+        Exit Function
+    End If
+
+    ' Descendre dans l'arborescence.
+    ' v1.2 - FIX : sous On Error Resume Next, un Set qui echoue CONSERVE
+    ' l'objet precedent -> la fonction renvoyait un ANCETRE au lieu de
+    ' Nothing des qu'un segment intermediaire manquait (risque : consommateur
+    ' type modSnooze deplacant vers le mauvais dossier). On repart de Nothing
+    ' a chaque etape et on teste Err apres chaque descente.
+    Dim parentFld As Object
+    For i = 1 To UBound(parts)
+        Set parentFld = folder
+        Set folder = Nothing
+        Err.Clear
+        Set folder = parentFld.Folders(parts(i))
+        If Err.Number <> 0 Or folder Is Nothing Then
+            Set GetFolderByPath = Nothing
+            Exit Function
+        End If
+    Next i
+    On Error GoTo 0
+
+    Set GetFolderByPath = folder
+End Function
+
+'-----------------------------------------------------------------------------
+' SafeReceivedTime
+' Date d'un item, lecture protegee : ReceivedTime, sinon SentOn, sinon 0.
+' Un ReportItem (ou un non-mail) peut lever sur l'une ou l'autre propriete.
+'-----------------------------------------------------------------------------
+Public Function SafeReceivedTime(ByVal itm As Object) As Date
+    On Error Resume Next
+    Dim d As Date
+    d = itm.ReceivedTime
+    If d <= 0 Then d = itm.SentOn
+    SafeReceivedTime = d
+End Function
+
+'-----------------------------------------------------------------------------
+' SafeSubject : Subject d'un item, lecture protegee ("" si illisible).
+'-----------------------------------------------------------------------------
+Public Function SafeSubject(ByVal itm As Object) As String
+    On Error Resume Next
+    SafeSubject = itm.Subject
+End Function
+
+'-----------------------------------------------------------------------------
+' SetStatus (v1.1 - fix B5)
+' Trace de progression "barre de statut". REALITE OUTLOOK : contrairement a
+' Excel, le modele objet Outlook n'expose AUCUNE API de barre de statut.
+' Explorer.StatusBar et Explorer.SetStatusBarMessage N'EXISTENT PAS : les
+' anciens appels (modMailExport, modPurgeCategories, modSnooze) etaient des
+' no-op silencieux sous On Error Resume Next.
+' Pas d'injection Win32 non plus : la barre Outlook moderne n'est pas un
+' controle msctls_statusbar32 classique (et toute nouvelle mecanique Win32
+' devrait d'abord passer par une sonde EDR). Un toast mshta par tick de
+' progression serait du spam visuel + des spawns de process repetes.
+' => Canal fiable retenu : le LOG (niveau DEBUG, visible via Maintenance >
+' Logs quand on veut suivre un lot). Le feedback utilisateur visible reste
+' la MsgBox de synthese de fin de lot cote appelant.
+'-----------------------------------------------------------------------------
+Public Sub SetStatus(ByVal modName As String, ByVal msg As String)
+    On Error Resume Next
+    If Len(Trim$(msg)) = 0 Then Exit Sub
+    modDebugLog.DDebug modName, "Statut : " & msg
+End Sub
+
+'-----------------------------------------------------------------------------
+' ExcelAlive (v1.2)
+' L'instance Excel repond-elle VRAIMENT ? Workbooks.Count impose un
+' aller-retour complet vers le processus, contrairement a .Version que le
+' proxy COM peut servir de memoire APRES la mort du processus (EXCEL.EXE
+' fantome : incident erreur 462 du 2026-07-03 cote tracker).
+' Centralisation du helper prive de modMailResponseTracker v5.2, pour
+' proteger TOUS les consommateurs de GetObject (ProjectTag, MailCampaign...).
+'-----------------------------------------------------------------------------
+Public Function ExcelAlive(ByVal xl As Object) As Boolean
+    On Error Resume Next
+    ExcelAlive = False
+    If xl Is Nothing Then Exit Function
+    Dim n As Long
+    n = -1
+    n = xl.Workbooks.count
+    ExcelAlive = (Err.Number = 0 And n >= 0)
+    Err.Clear
+End Function
+
+'-----------------------------------------------------------------------------
+' FormatDaslDate (v1.3 - pack v4) : date d'un filtre Restrict/Find ecrite
+' au FORMAT DU POSTE (date courte + heure 24 h, sans secondes).
+' CORRECTION : Outlook relit la chaine selon les reglages regionaux de
+' Windows. L'ancien format m/d/yyyy h:mm AM/PM ecrit en dur etait donc relu
+' JOUR/MOIS sur un poste francais des que le jour est <= 12. Preuve
+' (debug.log, rattrapage couleurs J-7..J+15) : le 14/09, la borne
+' "9/7/2026" (7 septembre) etait lue 9 juillet -> 251 RDV examines ; du
+' 16 au 24/09, "10/1/2026" (1er octobre) etait lue 10 janvier -> 1 a 7 RDV
+' examines au lieu d'environ 80. Format() suit les MEMES reglages
+' qu'Outlook : la chaine est relue telle qu'elle est ecrite.
+'-----------------------------------------------------------------------------
+Public Function FormatDaslDate(ByVal d As Date) As String
+    FormatDaslDate = Format$(d, "ddddd") & " " & Format$(d, "hh:nn")
+End Function
+
+'-----------------------------------------------------------------------------
+' TickMs (v1.4 - audit 11/2026, F10-05)
+' Millisecondes ecoulees depuis le demarrage de Windows, en Double (entier
+' exact). Ne repasse jamais par zero et ne devient jamais negatif, quelle
+' que soit la duree d'allumage du PC. A utiliser A LA PLACE de GetTickCount
+' pour toute echeance ou duree :
+'     t0 = modCommon.TickMs()           ' depart
+'     If modCommon.ElapsedMs(t0) > 1500 Then ...
+'     deadline = modCommon.TickMs() + 5000
+'     If modCommon.TickMs() < deadline Then ...  ' echeance pas encore atteinte
+' Une variable "pas d'echeance" vaut 0 : TickMs() est toujours > 0.
+' Contrairement a Timer, insensible au passage de minuit.
+'-----------------------------------------------------------------------------
+Public Function TickMs() As Double
+    On Error Resume Next
+    TickMs = CDbl(GetTickCount64())
+End Function
+
+'-----------------------------------------------------------------------------
+' ElapsedMs (v1.4) : millisecondes ecoulees depuis startMs (valeur rendue
+' plus tot par TickMs). Jamais negatif.
+'-----------------------------------------------------------------------------
+Public Function ElapsedMs(ByVal startMs As Double) As Double
+    Dim d As Double
+    d = TickMs() - startMs
+    If d < 0 Then d = 0
+    ElapsedMs = d
+End Function
+
+'-----------------------------------------------------------------------------
+' SleepMs (v1.4) : attente de ms millisecondes qui rend VRAIMENT la main a
+' Windows (Sleep par tranches de 50 ms) tout en laissant Outlook traiter
+' ses messages (DoEvents apres chaque tranche). Remplace les boucles
+' "Do While Timer < fin : DoEvents : Loop", qui font tourner un coeur a
+' 100 % et ne sortent jamais si l'attente chevauche minuit.
+' ATTENTION : DoEvents laisse passer les evenements Outlook et les differes
+' modDefer pendant l'attente (comme les anciennes boucles). ms <= 0 : un
+' seul DoEvents.
+'-----------------------------------------------------------------------------
+Public Sub SleepMs(ByVal ms As Long)
+    On Error Resume Next
+    If ms <= 0 Then
+        DoEvents
+        Exit Sub
+    End If
+    Dim t0 As Double, remain As Double, slice As Long
+    t0 = TickMs()
+    Do
+        remain = ms - ElapsedMs(t0)
+        If remain <= 0 Then Exit Do
+        slice = SLEEP_SLICE_MS
+        If remain < slice Then slice = CLng(remain)
+        If slice < 1 Then slice = 1
+        Sleep slice
+        DoEvents
+    Loop
+End Sub

@@ -1,0 +1,1454 @@
+Option Explicit
+
+'=============================================================================
+' modContactBook v1.2  (2026-12-02) - classeur "Nouveaux contacts.xlsm"
+' v1.2 (2026-12-02) : trois commandes de plus (modContactHarvest v1.2).
+'   - AJOUTER A LA FICHE : quatrieme choix "Ajouter" de la colonne Creer,
+'     pour une personne dont le nom porte deja une fiche (colonnes masquees
+'     _FicheID / _FicheStoreID posees par l'analyse). "Creer les contacts"
+'     met alors l'adresse dans le premier emplacement libre de cette fiche
+'     (e-mail 1, 2 ou 3), avec une ligne dans le journal de la fiche
+'     (reglage ContactHarvestJournal) ; Statut "Ajoute a la fiche <nom>
+'     (e-mail N) le ...". Chaque ajout est note dans un fichier
+'     d'annulation (dossier des rapports d'Outlook) : la commande Outlook
+'     "Annuler la derniere modification des fiches" sait le rejouer.
+'     Bouton "Ajouter a la fiche" : pose ce choix sur la selection.
+'   - JAMAIS (DOMAINE) : ecarte d'un coup toutes les adresses du domaine
+'     des lignes selectionnees : ligne "@domaine" dans la feuille Ignores
+'     (lue par l'analyse), lignes du domaine passees a "Jamais". Une seule
+'     confirmation. Messageries grand public (gmail...) refusees.
+'   - NOUVELLE ANALYSE : demande l'analyse a Outlook sans y retourner, par
+'     le canal de commandes (note du dossier Notes\ClassicOutlook-Toolkit,
+'     comme les classeurs Suivi des mails et Campagnes). Outlook relit les
+'     memes boites que la derniere fois, depuis la derniere analyse, sans
+'     question (premiere fois : ses deux questions). Accuse de reception
+'     lu dans le registre, sans rappeler Outlook ; sans accuse : message
+'     (ThisOutlookSession v10.21 et modDefer v1.19 requis dans Outlook).
+'   - une ligne "Ajoute ..." est reglee, comme "Cree ..." et "Deja ..." :
+'     plus jamais retentee ni modifiee, retiree a l'analyse suivante.
+'   - ThisWorkbook inchange (v1.0) : CancelStatusClear, qu'il appelle a la
+'     fermeture, annule desormais toutes les echeances du module.
+' v1.1 (2026-12-02) : relecture avant mise en production.
+'   - dernier controle a la creation : une adresse qui a recu une fiche
+'     depuis l'analyse (e-mail 1, 2 ou 3 d'une fiche de l'un des dossiers
+'     de contacts de la liste) n'est pas recreee ; Statut "Deja dans
+'     Outlook : <dossier>" (la liste peut etre traitee plusieurs jours
+'     apres l'analyse) ;
+'   - dossiers Outlook de la liste resolus une seule fois par clic ;
+'   - enregistrement du classeur impossible (lecture seule) : les fiches
+'     restent creees et le Statut ecrit, plus de message d'erreur trompeur ;
+'   - Oui / Non / Jamais et Changer le dossier : ecran fige pendant
+'     l'ecriture (plus rapide sur une grande selection).
+' v1.0 (2026-12-02) : creation.
+'
+' MODULE STANDARD DU CLASSEUR (projet VBA d'Excel, distinct du projet VBA
+' d'Outlook). A creer une fois : Excel, Alt+F11 -> VBAProject (Nouveaux
+' contacts.xlsm) -> Insertion > Module -> F4 : nommer le module
+' "modContactBook" -> coller. ThisWorkbook (code fourni a part) branche les
+' evenements. Enregistrer (Ctrl+S) : le classeur reste un .xlsm.
+'
+' Le classeur est REMPLI par Outlook (modContactHarvest, commande "Contacts
+' a creer depuis les mails") ; ce module cree les fiches depuis le ruban :
+'   - onglet "Nouveaux contacts" (customUI14.xml du fichier) : Rbn_OnLoad,
+'     Rbn_Action ;
+'   - Nouvelle analyse : relance l'analyse des mails par Outlook (memes
+'     boites, depuis la derniere analyse) ;
+'   - Creer les contacts : une fiche Outlook par ligne "Oui" pas encore
+'     creee (Statut vide ou "Erreur..."), dans son dossier de destination,
+'     et l'adresse de chaque ligne "Ajouter" sur la fiche du meme nom ;
+'     Statut = "Cree le jj/mm/aaaa hh:nn", "Ajoute a la fiche ...", "Deja
+'     dans Outlook : <dossier>" ou "Erreur : ..." ; une adresse deja
+'     reglee (ou deux fois dans la liste, ou deja presente dans Outlook)
+'     n'est jamais recreee ; une seule confirmation (fiches par dossier,
+'     adresses ajoutees) ;
+'   - Oui / Non / Ajouter a la fiche / Jamais / Jamais (domaine) : colonne
+'     Creer des lignes selectionnees (lignes visibles seulement, lignes
+'     deja reglees laissees) ;
+'   - Changer le dossier : dossier de destination des lignes selectionnees
+'     (numero de la liste ou morceau du nom) ;
+'   - Ouvrir le mail (ou double-clic sur l'objet) : dernier mail ou la
+'     personne apparait, ouvert dans Outlook ;
+'   - Liste, Adresses ignorees, Aide : navigation.
+'
+' FICHE CREEE : prenom, nom, e-mail 1 (nom affiche "Prenom NOM (adresse)"),
+' societe, fonction, telephone bureau, mobile, categorie (cle
+' ContactHarvestCategory de config.ini, recopiee par Outlook dans _Listes),
+' notes = section "=== JOURNAL ===" (meme format que les modules contacts
+' d'Outlook) avec la date et le mail d'origine. Sans prenom ni nom : classee
+' sous la societe, sinon sous l'adresse.
+'
+' CONTRAT DE DONNEES avec modContactHarvest (Outlook) : colonnes reconnues
+' par leur EN-TETE exact (ligne 1 de "Contacts") ; dossiers dans la feuille
+' masquee "_Listes" (A libelle, B StoreID, C EntryID, a partir de la ligne
+' 2) ; reglages en colonne H de "_Listes" : H1 categorie, H2 derniere
+' analyse, H3 journal (1 / 0), H4 dossier des rapports d'Outlook. Valeurs
+' de Creer : Oui / Non / Ajouter / Jamais. Feuille "Ignores", colonne A :
+' une adresse, ou "@domaine" pour tout un domaine.
+'
+' OUTLOOK : pilote directement (GetObject, liaison tardive) ; Outlook doit
+' etre ouvert. Rien n'est envoye a qui que ce soit.
+'
+' TEXTES AFFICHES : marqueurs d'accent ASCII decodes par A(), PRIVEE (meme
+' table que modConfig.A() cote Outlook). Jamais de donnee a l'interieur
+' d'A().
+' PIEGE VBA : sous On Error Resume Next, une erreur DANS la condition d'un If
+' fait executer la branche Then : toute lecture COM est faite dans une
+' variable AVANT le test.
+'=============================================================================
+
+Private Const MOD_VERSION As String = "v1.2 - 2026-12-02"
+
+Private Const SH_MAIN As String = "Contacts"
+Private Const SH_LISTS As String = "_Listes"
+Private Const SH_HELP As String = "Aide"
+Private Const TAB_ID As String = "tabNewContacts"
+Private Const APP_TITLE As String = "Nouveaux contacts"
+Private Const CHOICE_YES As String = "Oui"
+Private Const CHOICE_NO As String = "Non"
+Private Const CHOICE_ADD As String = "Ajouter"
+Private Const CHOICE_NEVER As String = "Jamais"
+Private Const OL_CONTACT_ITEM As Long = 2
+Private Const OL_CONTACT_CLASS As Long = 40    ' olContact : classe d'une fiche
+Private Const XL_VISIBLE As Long = 12          ' xlCellTypeVisible
+Private Const HEADER_SCAN_COLS As Long = 40
+Private Const STATUS_TIMEOUT_SEC As Long = 20
+Private Const FOLDER_PROMPT_MAX As Long = 800  ' une InputBox est coupee vers 1 024 caracteres
+Private Const JOURNAL_MARK As String = "=== JOURNAL ==="
+
+' Nature d'une ligne a traiter par "Creer les contacts".
+Private Const KIND_NONE As Long = 0
+Private Const KIND_CREATE As Long = 1          ' "Oui" : nouvelle fiche
+Private Const KIND_ADD As Long = 2             ' "Ajouter" : adresse sur la fiche du meme nom
+
+' Reglages recopies par Outlook dans _Listes (colonne H, numero de ligne).
+Private Const SET_CATEGORY As Long = 1
+Private Const SET_JOURNAL As Long = 3
+Private Const SET_REPORT_DIR As Long = 4
+
+' Canal de commandes vers Outlook (meme mecanisme que les classeurs Suivi
+' des mails et Campagnes) : note unique du dossier Notes\ClassicOutlook-Toolkit.
+Private Const CMD_FOLDER_NAME As String = "ClassicOutlook-Toolkit"
+Private Const CMD_SCAN As String = "CONTACT_SCAN"
+Private Const OL_FOLDER_NOTES As Long = 12
+Private Const OL_NOTE_ITEM As Long = 5
+' Accuse de reception : Outlook (modContactHarvest) l'ecrit dans le registre,
+' valeur "<horodatage de la commande>|<etat>" ; lu ici sans appeler Outlook.
+Private Const REG_APP As String = "Toolkit"
+Private Const REG_SECTION As String = "ContactHarvest"
+Private Const REG_REMOTE_ACK As String = "RemoteAck"
+Private Const ACK_FIRST_SEC As Long = 5        ' accuse de reception attendu apres...
+Private Const ACK_SECOND_SEC As Long = 20      ' ... puis encore (Outlook occupe) avant de prevenir
+
+' Fichier d'annulation des adresses ajoutees : format de modContactCommon
+' (Outlook), rejoue par "Annuler la derniere modification des fiches".
+Private Const UNDO_MAGIC As String = "# ClassicOutlook-Toolkit contact undo v1"
+Private Const UNDO_SOURCE As String = "ContactHarvest - adresses ajoutees"
+
+' Messageries grand public (nom principal du domaine) : jamais ignorees en
+' bloc. Meme liste que GENERIC_DOMAINS de modContactHarvest.
+Private Const PUBLIC_DOMAINS As String = "|gmail|googlemail|outlook|hotmail|live|msn|passport|yahoo|ymail|rocketmail|aol|orange|wanadoo|free|sfr|neuf|cegetel|club-internet|noos|numericable|bbox|laposte|icloud|me|mac|protonmail|proton|pm|tutanota|gmx|web|t-online|bluewin|libero|tiscali|alice|virgilio|yandex|mail|zoho|hey|fastmail|"
+
+' Ruban (IRibbonUI) recu par Rbn_OnLoad. Perdu si le projet VBA est
+' reinitialise : l'onglet reste utilisable, seule l'activation auto manque.
+Private mRibbon As Object
+Private mStatusAt As Date
+' Commande envoyee a Outlook, en attente de son accuse de reception.
+Private mAckAt As Date
+Private mCmdStamp As String        ' horodatage de la commande ("" = rien en attente)
+Private mAckTries As Long
+
+' Colonnes de la feuille Contacts (relues a chaque action).
+Private cCreate As Long
+Private cFirst As Long
+Private cLast As Long
+Private cEmail As Long
+Private cCompany As Long
+Private cTitle As Long
+Private cPhone As Long
+Private cMobile As Long
+Private cFolder As Long
+Private cLastDate As Long
+Private cSubject As Long
+Private cStatus As Long
+Private cEid As Long
+Private cSid As Long
+Private cCardEid As Long
+Private cCardSid As Long
+Private cMax As Long
+
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'=============================================================================
+' RUBAN
+'=============================================================================
+Public Sub Rbn_OnLoad(ribbon As Object)
+    On Error Resume Next
+    Set mRibbon = ribbon
+    mRibbon.ActivateTab TAB_ID
+End Sub
+
+Public Sub Rbn_Action(control As Object)
+    Dim tg As String
+    On Error Resume Next
+    tg = ""
+    tg = CStr(control.Tag)
+    On Error GoTo 0
+    Select Case tg
+        Case "SCAN":     NewScan
+        Case "CREATE":   CreateContacts
+        Case "YES":      SetChoiceYes
+        Case "NO":       SetChoiceNo
+        Case "ADD":      SetChoiceAdd
+        Case "NEVER":    SetChoiceNever
+        Case "NEVERDOM": IgnoreDomains
+        Case "FOLDER":   ChangeFolder
+        Case "OPENMAIL": OpenSourceMail
+        Case "LIST":     ShowList
+        Case "IGNORED":  ShowIgnored
+        Case "HELP":     ShowHelp
+    End Select
+End Sub
+
+Public Sub ActivateRibbonTab()
+    On Error Resume Next
+    If mRibbon Is Nothing Then Exit Sub
+    mRibbon.ActivateTab TAB_ID
+End Sub
+
+'=============================================================================
+' EVENEMENTS (delegues par ThisWorkbook)
+'=============================================================================
+' Double-clic sur l'objet du mail : ouvre ce mail dans Outlook.
+Public Sub OnBeforeDoubleClick(ByVal Sh As Object, ByVal Target As Range, ByRef Cancel As Boolean)
+    On Error Resume Next
+    If StrComp(CStr(Sh.Name), SH_MAIN, vbTextCompare) <> 0 Then Exit Sub
+    If Target.Row < 2 Then Exit Sub
+    If Not LoadCols(Sh, False) Then Exit Sub
+    If cSubject = 0 Or Target.Column <> cSubject Then Exit Sub
+    Cancel = True
+    OpenMailOfRow Sh, Target.Row
+End Sub
+
+'=============================================================================
+' CREER LES CONTACTS
+'=============================================================================
+Public Sub CreateContacts()
+    Dim ws As Worksheet, last As Long, data As Variant, r As Long, n As Long, k As Long
+    Dim byFolder As Object, done As Object, folders As Object, ol As Object, fld As Object
+    Dim adr As String, lbl As String, st As String, msg As String, key As Variant, shown As Long
+    Dim dupLbl As String, kind As Long, nNew As Long, nAdd As Long
+    Dim nOk As Long, nAdded As Long, nErr As Long, nDup As Long, category As String, res As String
+    Dim undo As String, undoFile As String, journalOn As Boolean
+    Dim errNo As Long, errDesc As String
+    On Error GoTo ErrH
+    StopStatusTimer
+    Set ws = MainSheet()
+    If ws Is Nothing Then Exit Sub
+    If Not LoadCols(ws, True) Then Exit Sub
+    last = LastDataRow(ws)
+    If last < 2 Then
+        MsgBox A("La liste est vide. Lancez l'analyse : bouton Nouvelle analyse, ou dans Outlook, onglet ") & _
+                 A("Contacts > Avanc~e > Contacts ~a cr~eer depuis les mails."), vbInformation, APP_TITLE
+        Exit Sub
+    End If
+    data = ws.Range(ws.Cells(1, 1), ws.Cells(last, cMax)).Value
+
+    ' Adresses deja reglees (une adresse n'est jamais traitee deux fois).
+    Set done = CreateObject("Scripting.Dictionary")
+    For r = 2 To last
+        adr = LCase$(CellText(data, r, cEmail))
+        If Len(adr) > 0 And IsSettled(CellText(data, r, cStatus)) Then
+            If Not done.Exists(adr) Then done.Add adr, r
+        End If
+    Next r
+
+    ' Lignes a traiter : fiches a creer (par dossier), adresses a ajouter.
+    Set byFolder = CreateObject("Scripting.Dictionary")
+    For r = 2 To last
+        Select Case RowKind(data, r)
+            Case KIND_CREATE
+                nNew = nNew + 1
+                lbl = CellText(data, r, cFolder)
+                If Len(lbl) = 0 Then lbl = A("(aucun dossier choisi)")
+                byFolder(lbl) = byFolder(lbl) + 1
+            Case KIND_ADD
+                nAdd = nAdd + 1
+        End Select
+    Next r
+    n = nNew + nAdd
+    If n = 0 Then
+        MsgBox A("Aucune ligne ~a traiter : mettez Oui (nouvelle fiche) ou Ajouter (adresse sur la fiche du m~xme nom) ") & _
+                 A("dans la colonne Cr~eer. Les lignes d~ej~a r~egl~ees sont ignor~ees."), vbInformation, APP_TITLE
+        Exit Sub
+    End If
+    If nNew > 0 Then
+        msg = A("Cr~eer ") & nNew & A(" fiche(s) contact dans Outlook :") & vbCrLf
+        For Each key In byFolder.Keys
+            shown = shown + 1
+            If shown > 10 Then
+                msg = msg & "   ..." & vbCrLf
+                Exit For
+            End If
+            msg = msg & "   " & byFolder(key) & "  -  " & Shorten(CStr(key), 70) & vbCrLf
+        Next key
+        msg = msg & vbCrLf
+    End If
+    If nAdd > 0 Then
+        msg = msg & A("Ajouter ") & nAdd & A(" adresse(s) ~a des fiches existantes (e-mail 2 ou 3 de la fiche du m~xme nom).") & _
+              vbCrLf & vbCrLf
+    End If
+    ' MSGLOOP-OK : 10 dossiers au plus dans le texte.
+    If MsgBox(msg & "Continuer ?", vbYesNo + vbQuestion + vbDefaultButton1, APP_TITLE) <> vbYes Then Exit Sub
+
+    Set ol = GetOutlook()
+    If ol Is Nothing Then Exit Sub
+    category = ListSetting(SET_CATEGORY)
+    journalOn = (ListSetting(SET_JOURNAL) <> "0")
+    Application.Cursor = xlWait
+    Application.StatusBar = A("Lecture des dossiers de contacts...")
+    Set folders = LoadFolders(ol)
+    For r = 2 To last
+        kind = RowKind(data, r)
+        If kind <> KIND_NONE Then
+            k = k + 1
+            Application.StatusBar = A("Traitement des lignes : ") & k & " / " & n
+            adr = LCase$(CellText(data, r, cEmail))
+            lbl = CellText(data, r, cFolder)
+            If done.Exists(adr) Then
+                st = A("Doublon de la ligne ") & done(adr)
+                nDup = nDup + 1
+            ElseIf kind = KIND_CREATE And Len(lbl) = 0 Then
+                st = A("Erreur : aucun dossier de destination")
+                nErr = nErr + 1
+            ElseIf kind = KIND_CREATE And Not folders.Exists(lbl) Then
+                st = A("Erreur : dossier introuvable dans Outlook")
+                nErr = nErr + 1
+            Else
+                ' Dernier controle : une fiche a pu recevoir l'adresse depuis l'analyse.
+                dupLbl = ExistingCardFolder(folders, adr)
+                If Len(dupLbl) > 0 Then
+                    st = A("D~ej~a dans Outlook : ") & dupLbl
+                    nDup = nDup + 1
+                    done(adr) = r
+                ElseIf kind = KIND_ADD Then
+                    st = AddToCard(ol, data, r, journalOn, undo)
+                    If IsAdded(st) Then
+                        nAdded = nAdded + 1
+                        done(adr) = r
+                    ElseIf IsSettled(st) Then
+                        nDup = nDup + 1
+                        done(adr) = r
+                    Else
+                        nErr = nErr + 1
+                    End If
+                Else
+                    Set fld = folders.Item(lbl)
+                    st = CreateOne(fld, data, r, category)
+                    If IsCreated(st) Then
+                        nOk = nOk + 1
+                        done(adr) = r
+                    Else
+                        nErr = nErr + 1
+                    End If
+                End If
+            End If
+            ws.Cells(r, cStatus).Value = st
+            If (k Mod 10) = 0 Then DoEvents
+        End If
+    Next r
+    Application.Cursor = xlDefault
+    Application.StatusBar = False
+    ' Adresses ajoutees : fichier d'annulation pour Outlook.
+    undoFile = WriteUndoFile(undo)
+    undo = ""
+    ' Classeur en lecture seule : les fiches sont a jour et le Statut ecrit ;
+    ' seul l'enregistrement manque (Excel le proposera a la fermeture).
+    On Error Resume Next
+    ThisWorkbook.Save
+    Err.Clear
+    On Error GoTo ErrH
+
+    res = nOk & A(" fiche(s) cr~e~ee(s)")
+    If nAdded > 0 Then res = res & ", " & nAdded & A(" adresse(s) ajout~ee(s) ~a des fiches existantes")
+    If nDup > 0 Then res = res & ", " & nDup & A(" d~ej~a pr~esente(s) ou en double, laiss~ee(s)")
+    If Len(undoFile) > 0 Then
+        res = res & A(". Ajouts annulables dans Outlook : Contacts > Avanc~e > Annuler la derni~fre modification des fiches")
+    End If
+    If nErr > 0 Then
+        res = res & ". " & nErr & A(" erreur(s) : voir la colonne Statut (une ligne en erreur est retent~ee au prochain clic).")
+        MsgBox res, vbExclamation, APP_TITLE
+    Else
+        ShowStatus res & "."
+    End If
+    Exit Sub
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    On Error Resume Next
+    Application.Cursor = xlDefault
+    Application.StatusBar = False
+    WriteUndoFile undo
+    MsgBox A("Erreur pendant le traitement : ") & errNo & " - " & errDesc & vbCrLf & _
+           A("Les lignes d~ej~a trait~ees sont not~ees dans la colonne Statut."), vbExclamation, APP_TITLE
+End Sub
+
+' Ligne a traiter : Oui (nouvelle fiche) ou Ajouter (adresse sur la fiche du
+' meme nom), adresse lisible, pas encore reglee.
+Private Function RowKind(ByRef data As Variant, ByVal r As Long) As Long
+    Dim v As String
+    v = CellText(data, r, cCreate)
+    If StrComp(v, CHOICE_YES, vbTextCompare) = 0 Then
+        RowKind = KIND_CREATE
+    ElseIf StrComp(v, CHOICE_ADD, vbTextCompare) = 0 Then
+        RowKind = KIND_ADD
+    Else
+        Exit Function
+    End If
+    If InStr(CellText(data, r, cEmail), "@") < 2 Then RowKind = KIND_NONE
+    If IsSettled(CellText(data, r, cStatus)) Then RowKind = KIND_NONE
+End Function
+
+Private Function IsCreated(ByVal st As String) As Boolean
+    IsCreated = (StrComp(Left$(Trim$(st), 4), A("Cr~e~e"), vbTextCompare) = 0)
+End Function
+
+Private Function IsAdded(ByVal st As String) As Boolean
+    IsAdded = (StrComp(Left$(Trim$(st), 4), "Ajou", vbTextCompare) = 0)
+End Function
+
+' Ligne reglee : fiche creee ("Cree le ..."), adresse ajoutee a une fiche
+' ("Ajoute a la fiche ...") ou deja presente dans Outlook ("Deja dans
+' Outlook : ..."). Plus jamais retentee ni modifiee.
+Private Function IsSettled(ByVal st As String) As Boolean
+    IsSettled = IsCreated(st) Or IsAdded(st)
+    If Not IsSettled Then IsSettled = (StrComp(Left$(Trim$(st), 4), A("D~ej~a"), vbTextCompare) = 0)
+End Function
+
+' Une fiche. Renvoie le texte du Statut ("Cree le ..." ou "Erreur : ...").
+Private Function CreateOne(ByVal fld As Object, ByRef data As Variant, ByVal r As Long, _
+                           ByVal category As String) As String
+    Dim ct As Object, fn As String, ln As String, adr As String, disp As String, comp As String
+    Dim ttl As String, ph As String, mob As String, subj As String, dt As String, tries As Long
+    Dim entry As String, saved As Boolean
+    On Error GoTo ErrH
+    fn = CellText(data, r, cFirst)
+    ln = CellText(data, r, cLast)
+    adr = LCase$(CellText(data, r, cEmail))
+    comp = CellText(data, r, cCompany)
+    ttl = CellText(data, r, cTitle)
+    ph = CellText(data, r, cPhone)
+    mob = CellText(data, r, cMobile)
+    subj = CellText(data, r, cSubject)
+    dt = DateText(data, r, cLastDate)
+
+    Set ct = fld.Items.Add(OL_CONTACT_ITEM)
+    If Len(fn) > 0 Then ct.FirstName = fn
+    If Len(ln) > 0 Then ct.LastName = ln
+    disp = Trim$(fn & " " & ln)
+    If Len(disp) = 0 Then
+        If Len(comp) > 0 Then disp = comp Else disp = adr
+        ct.FileAs = disp
+    End If
+    ct.Email1Address = adr
+    ct.Email1DisplayName = disp & " (" & adr & ")"
+    If Len(comp) > 0 Then ct.CompanyName = comp
+    If Len(ttl) > 0 Then ct.JobTitle = ttl
+    If Len(ph) > 0 Then ct.BusinessTelephoneNumber = ph
+    If Len(mob) > 0 Then ct.MobileTelephoneNumber = mob
+    If Len(category) > 0 Then ct.Categories = category
+    entry = "[" & Format$(Date, "dd/mm/yyyy") & "] " & A("Fiche cr~e~ee depuis les mails (classeur Nouveaux contacts)")
+    If Len(dt) > 0 Or Len(subj) > 0 Then
+        entry = entry & A(" - dernier mail")
+        If Len(dt) > 0 Then entry = entry & " du " & dt
+        If Len(subj) > 0 Then entry = entry & " : " & subj
+    End If
+    ct.Body = JOURNAL_MARK & vbCrLf & entry & vbCrLf
+
+    ' Exchange Online : erreurs passageres, trois essais.
+    For tries = 1 To 3
+        Err.Clear
+        On Error Resume Next
+        ct.Save
+        saved = (Err.Number = 0)
+        On Error GoTo ErrH
+        If saved Then Exit For
+        Application.Wait Now + TimeSerial(0, 0, 1)
+    Next tries
+    If Not saved Then
+        CreateOne = A("Erreur : enregistrement refus~e par Outlook")
+        Exit Function
+    End If
+    CreateOne = A("Cr~e~e le ") & Format$(Now, "dd/mm/yyyy hh:nn")
+    Exit Function
+ErrH:
+    CreateOne = "Erreur : " & Err.Number & " - " & Shorten(Err.Description, 120)
+End Function
+
+' Adresse d'une ligne "Ajouter" mise sur la fiche du meme nom (colonnes
+' _FicheID / _FicheStoreID posees par l'analyse) : premier emplacement libre
+' parmi e-mail 1, 2, 3 ; nom affiche "Nom de la fiche (adresse)" ; ligne de
+' journal si journalOn. Renvoie le texte du Statut. undo recoit les lignes
+' d'annulation de la fiche, seulement si l'enregistrement a reussi.
+Private Function AddToCard(ByVal ol As Object, ByRef data As Variant, ByVal r As Long, _
+                           ByVal journalOn As Boolean, ByRef undo As String) As String
+    Dim ct As Object, eid As String, sid As String, adr As String, who As String, k As Long, slot As Long
+    Dim cur As String, oldAdr As String, oldDisp As String, newAdr As String, newDisp As String
+    Dim oldBody As String, entry As String, subj As String, dt As String, lines As String
+    Dim cardSid As String, cardEid As String, cls As Long, tries As Long, saved As Boolean
+    On Error GoTo ErrH
+    adr = LCase$(CellText(data, r, cEmail))
+    eid = CellText(data, r, cCardEid)
+    sid = CellText(data, r, cCardSid)
+    If Len(eid) = 0 Then
+        AddToCard = A("Erreur : aucune fiche du m~xme nom connue (choisir Oui, ou relancer l'analyse)")
+        Exit Function
+    End If
+    On Error Resume Next
+    Set ct = Nothing
+    Set ct = ol.Session.GetItemFromID(eid, sid)
+    cls = 0
+    If Not ct Is Nothing Then cls = ct.Class
+    Err.Clear
+    On Error GoTo ErrH
+    If ct Is Nothing Or cls <> OL_CONTACT_CLASS Then
+        AddToCard = A("Erreur : fiche introuvable (d~eplac~ee ou supprim~ee) - relancer l'analyse")
+        Exit Function
+    End If
+    who = Trim$(CStr(ct.FullName))
+    If Len(who) = 0 Then who = Trim$(CStr(ct.FileAs))
+    For k = 1 To 3
+        cur = LCase$(Trim$(CStr(CallByName(ct, "Email" & k & "Address", VbGet))))
+        If cur = adr Then
+            AddToCard = A("D~ej~a dans Outlook : fiche ") & who
+            Exit Function
+        End If
+        If Len(cur) = 0 And slot = 0 Then slot = k
+    Next k
+    If slot = 0 Then
+        AddToCard = "Erreur : la fiche " & who & A(" a d~ej~a trois adresses")
+        Exit Function
+    End If
+
+    oldAdr = CStr(CallByName(ct, "Email" & slot & "Address", VbGet))
+    oldDisp = CStr(CallByName(ct, "Email" & slot & "DisplayName", VbGet))
+    CallByName ct, "Email" & slot & "Address", VbLet, adr
+    CallByName ct, "Email" & slot & "DisplayName", VbLet, who & " (" & adr & ")"
+    newAdr = CStr(CallByName(ct, "Email" & slot & "Address", VbGet))
+    newDisp = CStr(CallByName(ct, "Email" & slot & "DisplayName", VbGet))
+    cardSid = CStr(ct.Parent.StoreID)
+    cardEid = CStr(ct.EntryID)
+    lines = UndoLine(cardSid, cardEid, "Email" & slot & "Address", oldAdr, newAdr)
+    If newDisp <> oldDisp Then
+        lines = lines & UndoLine(cardSid, cardEid, "Email" & slot & "DisplayName", oldDisp, newDisp)
+    End If
+    If journalOn Then
+        subj = CellText(data, r, cSubject)
+        dt = DateText(data, r, cLastDate)
+        entry = "[" & Format$(Date, "dd/mm/yyyy") & "] " & _
+                A("Adresse ajout~ee depuis les mails (classeur Nouveaux contacts) : ") & adr
+        If Len(dt) > 0 Or Len(subj) > 0 Then
+            entry = entry & A(" - dernier mail")
+            If Len(dt) > 0 Then entry = entry & " du " & dt
+            If Len(subj) > 0 Then entry = entry & " : " & subj
+        End If
+        oldBody = CStr(ct.Body)
+        ct.Body = JournalInsert(oldBody, entry)
+        lines = lines & UndoLine(cardSid, cardEid, "Body", oldBody, CStr(ct.Body))
+    End If
+
+    ' Exchange Online : erreurs passageres, trois essais.
+    For tries = 1 To 3
+        Err.Clear
+        On Error Resume Next
+        ct.Save
+        saved = (Err.Number = 0)
+        On Error GoTo ErrH
+        If saved Then Exit For
+        Application.Wait Now + TimeSerial(0, 0, 1)
+    Next tries
+    If Not saved Then
+        AddToCard = A("Erreur : enregistrement refus~e par Outlook")
+        Exit Function
+    End If
+    undo = undo & lines
+    AddToCard = A("Ajout~e ~a la fiche ") & who & " (e-mail " & slot & ") le " & Format$(Now, "dd/mm/yyyy hh:nn")
+    Exit Function
+ErrH:
+    AddToCard = "Erreur : " & Err.Number & " - " & Shorten(Err.Description, 120)
+End Function
+
+' Notes de la fiche avec une entree datee en tete de la section
+' "=== JOURNAL ===" (creee si besoin ; tout le reste est conserve). Meme
+' regle que modContactCommon.JournalInsert (Outlook).
+Private Function JournalInsert(ByVal body As String, ByVal entry As String) As String
+    Dim pos As Long
+    pos = InStr(1, body, JOURNAL_MARK, vbTextCompare)
+    If pos > 0 Then
+        JournalInsert = Left$(body, pos + Len(JOURNAL_MARK) - 1) & vbCrLf & entry & _
+                        Mid$(body, pos + Len(JOURNAL_MARK))
+    Else
+        JournalInsert = JOURNAL_MARK & vbCrLf & entry & vbCrLf & _
+                        IIf(Len(Trim$(body)) > 0, vbCrLf & body, "")
+    End If
+End Function
+
+'=============================================================================
+' ANNULATION DES ADRESSES AJOUTEES : fichier au format de modContactCommon
+' (Outlook). Une ligne par champ ecrit : boite, fiche, champ, ancienne
+' valeur, nouvelle valeur (tabulations). Outlook ne retablit un champ que
+' s'il porte encore la valeur ecrite ici.
+'=============================================================================
+Private Function UndoLine(ByVal sid As String, ByVal eid As String, ByVal prop As String, _
+                          ByVal oldV As String, ByVal newV As String) As String
+    If Len(sid) = 0 Or Len(eid) = 0 Then Exit Function
+    UndoLine = sid & vbTab & eid & vbTab & prop & vbTab & UndoEscape(oldV) & vbTab & UndoEscape(newV) & vbCrLf
+End Function
+
+Private Function UndoEscape(ByVal s As String) As String
+    s = Replace(s, "\", "\\")
+    s = Replace(s, vbTab, "\t")
+    s = Replace(s, vbCr, "\r")
+    s = Replace(s, vbLf, "\n")
+    UndoEscape = s
+End Function
+
+' Ecrit le fichier d'annulation (UTF-8) dans le dossier des rapports
+' d'Outlook (recopie par l'analyse dans _Listes). Renvoie son chemin ; ""
+' si rien a ecrire ou dossier inconnu (analyse d'avant la v1.2) : le Statut
+' de chaque ligne garde alors la seule trace des ajouts.
+Private Function WriteUndoFile(ByVal body As String) As String
+    Dim dirPath As String, path As String, stm As Object, fso As Object
+    On Error GoTo ErrH
+    If Len(body) = 0 Then Exit Function
+    dirPath = ListSetting(SET_REPORT_DIR)
+    If Len(dirPath) = 0 Then Exit Function
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FolderExists(dirPath) Then Exit Function
+    path = dirPath & "\NouveauxContacts-Ajouts-" & Format$(Now, "yyyymmdd-hhnnss") & "-undo.tsv"
+    Set stm = CreateObject("ADODB.Stream")
+    stm.Type = 2                    ' adTypeText
+    stm.Charset = "utf-8"
+    stm.Open
+    stm.WriteText UNDO_MAGIC & vbTab & UNDO_SOURCE & vbTab & Format$(Now, "yyyy-mm-dd hh:nn:ss") & vbCrLf & body
+    stm.SaveToFile path, 2          ' adSaveCreateOverWrite
+    stm.Close
+    WriteUndoFile = path
+    Exit Function
+ErrH:
+    On Error Resume Next
+    If Not stm Is Nothing Then stm.Close
+End Function
+
+' Dossiers de contacts de la liste (_Listes : A libelle, B StoreID, C
+' EntryID) : libelle -> dossier Outlook (sans casse). Un dossier introuvable
+' (supprime, boite fermee) est absent du resultat. Lu une fois par clic.
+Private Function LoadFolders(ByVal ol As Object) As Object
+    Dim d As Object, wsL As Worksheet, last As Long, data As Variant, r As Long
+    Dim fld As Object, lbl As String
+    Set d = CreateObject("Scripting.Dictionary")
+    d.CompareMode = vbTextCompare
+    Set LoadFolders = d
+    Set wsL = ListsSheet()
+    If wsL Is Nothing Then Exit Function
+    last = wsL.Cells(wsL.Rows.Count, 1).End(xlUp).Row
+    If last < 2 Then Exit Function
+    data = wsL.Range(wsL.Cells(2, 1), wsL.Cells(last, 3)).Value
+    For r = 1 To UBound(data, 1)
+        lbl = Trim$(CStr(data(r, 1)))
+        If Len(lbl) > 0 Then
+            If Not d.Exists(lbl) Then
+                Set fld = Nothing
+                On Error Resume Next
+                Set fld = ol.Session.GetFolderFromID(CStr(data(r, 3)), CStr(data(r, 2)))
+                Err.Clear
+                On Error GoTo 0
+                If Not fld Is Nothing Then d.Add lbl, fld
+            End If
+        End If
+    Next r
+End Function
+
+' Une fiche porte-t-elle deja cette adresse (e-mail 1, 2 ou 3) dans l'un des
+' dossiers de contacts de la liste ? Libelle du dossier, "" sinon. Dernier
+' controle avant creation : la liste peut dater de plusieurs jours. Une
+' recherche refusee par Outlook compte comme "aucune fiche" (la creation
+' n'est jamais bloquee par ce controle).
+Private Function ExistingCardFolder(ByVal folders As Object, ByVal adr As String) As String
+    Dim key As Variant, fld As Object, itm As Object, q As String, flt As String
+    q = Replace(adr, "'", "''")
+    flt = "[Email1Address] = '" & q & "' OR [Email2Address] = '" & q & "' OR [Email3Address] = '" & q & "'"
+    On Error Resume Next
+    For Each key In folders.Keys
+        Set fld = Nothing
+        Set fld = folders.Item(key)
+        Set itm = Nothing
+        Err.Clear
+        If Not fld Is Nothing Then Set itm = fld.Items.Find(flt)
+        If Err.Number <> 0 Then
+            Err.Clear
+            Set itm = Nothing
+        End If
+        If Not itm Is Nothing Then
+            ExistingCardFolder = CStr(key)
+            Exit Function
+        End If
+    Next key
+End Function
+
+'=============================================================================
+' DECISIONS SUR LA SELECTION
+'=============================================================================
+Public Sub SetChoiceYes()
+    SetChoice CHOICE_YES
+End Sub
+
+Public Sub SetChoiceNo()
+    SetChoice CHOICE_NO
+End Sub
+
+Public Sub SetChoiceNever()
+    SetChoice CHOICE_NEVER
+End Sub
+
+' "Ajouter" : seulement les lignes dont le nom porte deja une fiche.
+Public Sub SetChoiceAdd()
+    Dim ws As Worksheet, selRows As Collection, rr As Variant, n As Long, skipped As Long, st As String
+    Dim card As String
+    StopStatusTimer
+    Set ws = SelectionSheet()
+    If ws Is Nothing Then Exit Sub
+    If Not LoadCols(ws, True) Then Exit Sub
+    If cCardEid = 0 Then
+        MsgBox A("Colonne _FicheID absente : relancez l'analyse (bouton Nouvelle analyse), elle la cr~ee."), _
+               vbExclamation, APP_TITLE
+        Exit Sub
+    End If
+    Set selRows = SelectedRows(ws)
+    If selRows.Count = 0 Then
+        ShowStatus A("S~electionnez une ou plusieurs lignes de la liste.")
+        Exit Sub
+    End If
+    Application.ScreenUpdating = False
+    For Each rr In selRows
+        st = CStr(ws.Cells(CLng(rr), cStatus).Value)
+        If Not IsSettled(st) Then
+            card = Trim$(CStr(ws.Cells(CLng(rr), cCardEid).Value))
+            If Len(card) > 0 Then
+                ws.Cells(CLng(rr), cCreate).Value = CHOICE_ADD
+                n = n + 1
+            Else
+                skipped = skipped + 1
+            End If
+        End If
+    Next rr
+    Application.ScreenUpdating = True
+    If skipped > 0 Then
+        ShowStatus n & A(" ligne(s) : Ajouter ; ") & skipped & A(" laiss~ee(s) (aucune fiche du m~xme nom : voir la colonne Remarque).")
+    Else
+        ShowStatus n & A(" ligne(s) : Ajouter (adresse mise sur la fiche du m~xme nom par Cr~eer les contacts).")
+    End If
+End Sub
+
+Private Sub SetChoice(ByVal v As String)
+    Dim ws As Worksheet, selRows As Collection, rr As Variant, n As Long, st As String
+    StopStatusTimer
+    Set ws = SelectionSheet()
+    If ws Is Nothing Then Exit Sub
+    If Not LoadCols(ws, True) Then Exit Sub
+    Set selRows = SelectedRows(ws)
+    If selRows.Count = 0 Then
+        ShowStatus A("S~electionnez une ou plusieurs lignes de la liste.")
+        Exit Sub
+    End If
+    Application.ScreenUpdating = False
+    For Each rr In selRows
+        st = CStr(ws.Cells(CLng(rr), cStatus).Value)
+        If Not IsSettled(st) Then
+            ws.Cells(CLng(rr), cCreate).Value = v
+            n = n + 1
+        End If
+    Next rr
+    Application.ScreenUpdating = True
+    If v = CHOICE_NEVER Then
+        ShowStatus n & A(" ligne(s) : Jamais (adresses ~ecart~ees ~a la prochaine analyse).")
+    Else
+        ShowStatus n & " ligne(s) : " & v & "."
+    End If
+End Sub
+
+Public Sub ChangeFolder()
+    Dim ws As Worksheet, selRows As Collection, rr As Variant, labels As Collection, i As Long
+    Dim prompt As String, ans As String, pick As String, n As Long, st As String, more As Boolean
+    StopStatusTimer
+    Set ws = SelectionSheet()
+    If ws Is Nothing Then Exit Sub
+    If Not LoadCols(ws, True) Then Exit Sub
+    Set selRows = SelectedRows(ws)
+    If selRows.Count = 0 Then
+        ShowStatus A("S~electionnez une ou plusieurs lignes de la liste.")
+        Exit Sub
+    End If
+    Set labels = FolderLabels()
+    If labels.Count = 0 Then
+        MsgBox A("Aucun dossier de contacts dans la liste : relancez l'analyse depuis Outlook."), _
+               vbExclamation, APP_TITLE
+        Exit Sub
+    End If
+    For i = 1 To labels.Count
+        If Len(prompt) > FOLDER_PROMPT_MAX Then
+            more = True
+            Exit For
+        End If
+        prompt = prompt & i & " - " & Shorten(CStr(labels(i)), 80) & vbCrLf
+    Next i
+    If more Then prompt = prompt & "..." & vbCrLf
+    ' MSGLOOP-OK : liste bornee a FOLDER_PROMPT_MAX caracteres.
+    ans = Trim$(InputBox(A("Dossier de destination des ") & selRows.Count & A(" ligne(s) s~electionn~ee(s) :") & _
+                         vbCrLf & vbCrLf & prompt & vbCrLf & _
+                         A("Num~ero, ou un morceau du nom du dossier :"), APP_TITLE))
+    If Len(ans) = 0 Then Exit Sub
+    If IsNumeric(ans) Then
+        i = 0
+        On Error Resume Next
+        i = CLng(ans)
+        On Error GoTo 0
+        If i >= 1 And i <= labels.Count Then pick = CStr(labels(i))
+    Else
+        For i = 1 To labels.Count
+            If InStr(1, CStr(labels(i)), ans, vbTextCompare) > 0 Then
+                pick = CStr(labels(i))
+                Exit For
+            End If
+        Next i
+    End If
+    If Len(pick) = 0 Then
+        MsgBox A("Dossier non trouv~e : ") & ans, vbExclamation, APP_TITLE
+        Exit Sub
+    End If
+    Application.ScreenUpdating = False
+    For Each rr In selRows
+        st = CStr(ws.Cells(CLng(rr), cStatus).Value)
+        If Not IsSettled(st) Then
+            ws.Cells(CLng(rr), cFolder).Value = pick
+            n = n + 1
+        End If
+    Next rr
+    Application.ScreenUpdating = True
+    ShowStatus n & " ligne(s) -> " & pick
+End Sub
+
+'=============================================================================
+' JAMAIS (DOMAINE) : toutes les adresses du domaine des lignes selectionnees.
+' Feuille Ignores : une ligne "@domaine" (lue par l'analyse d'Outlook, qui
+' ecarte alors le domaine et ses sous-domaines) ; lignes du domaine passees
+' a "Jamais". Pour revenir en arriere : supprimer la ligne "@domaine".
+'=============================================================================
+Public Sub IgnoreDomains()
+    Dim ws As Worksheet, wsI As Worksheet, selRows As Collection, rr As Variant, doms As Object, known As Object
+    Dim d As String, hit As String, pub As String, last As Long, lastI As Long, data As Variant, r As Long
+    Dim n As Long, nPub As Long, msg As String, key As Variant, shown As Long
+    StopStatusTimer
+    Set ws = SelectionSheet()
+    If ws Is Nothing Then Exit Sub
+    If Not LoadCols(ws, True) Then Exit Sub
+    Set selRows = SelectedRows(ws)
+    If selRows.Count = 0 Then
+        ShowStatus A("S~electionnez une ou plusieurs lignes de la liste.")
+        Exit Sub
+    End If
+    Set doms = CreateObject("Scripting.Dictionary")
+    doms.CompareMode = vbTextCompare
+    For Each rr In selRows
+        d = DomainOf(CStr(ws.Cells(CLng(rr), cEmail).Value))
+        If Len(d) > 0 Then
+            If IsPublicDomain(d) Then
+                ' Cinq noms au plus dans le message.
+                If InStr(1, ", " & pub & ", ", ", " & d & ", ", vbTextCompare) = 0 And nPub < 5 Then
+                    If Len(pub) > 0 Then pub = pub & ", "
+                    pub = pub & d
+                    nPub = nPub + 1
+                End If
+            ElseIf Not doms.Exists(d) Then
+                doms.Add d, 0
+            End If
+        End If
+    Next rr
+    If doms.Count = 0 Then
+        If Len(pub) > 0 Then
+            ' MSGLOOP-OK : cinq domaines au plus dans pub.
+            MsgBox A("Messagerie grand public (") & pub & A(") : le domaine entier n'est jamais ignor~e. ") & _
+                   A("Utilisez Jamais sur les lignes concern~ees."), vbInformation, APP_TITLE
+        Else
+            ShowStatus A("Aucune adresse dans la s~election.")
+        End If
+        Exit Sub
+    End If
+    Set wsI = SheetByName(A("Ignor~es"))
+    If wsI Is Nothing Then
+        MsgBox A("Feuille Ignor~es absente : relancez l'analyse, elle la recr~ee."), vbExclamation, APP_TITLE
+        Exit Sub
+    End If
+
+    ' Lignes concernees dans toute la liste (domaine et sous-domaines).
+    last = LastDataRow(ws)
+    data = ws.Range(ws.Cells(1, 1), ws.Cells(last, cMax)).Value
+    For r = 2 To last
+        hit = CoveredBy(doms, DomainOf(CellText(data, r, cEmail)))
+        If Len(hit) > 0 Then
+            If Not IsSettled(CellText(data, r, cStatus)) Then doms(hit) = doms(hit) + 1
+        End If
+    Next r
+    msg = A("Ne plus jamais proposer les adresses de ces domaines ?") & vbCrLf & vbCrLf
+    For Each key In doms.Keys
+        shown = shown + 1
+        If shown > 10 Then
+            msg = msg & "   ..." & vbCrLf
+            Exit For
+        End If
+        msg = msg & "   @" & CStr(key) & "  -  " & doms(key) & A(" ligne(s) de la liste") & vbCrLf
+    Next key
+    msg = msg & vbCrLf & A("Pour revenir en arri~fre : supprimer la ligne du domaine dans la feuille Ignor~es.")
+    If Len(pub) > 0 Then msg = msg & vbCrLf & vbCrLf & A("Laiss~e de c~ot~e (messagerie grand public) : ") & pub
+    ' MSGLOOP-OK : 10 domaines au plus dans le texte.
+    If MsgBox(msg, vbYesNo + vbQuestion + vbDefaultButton2, APP_TITLE) <> vbYes Then Exit Sub
+
+    ' Feuille Ignores : "@domaine", une seule fois. Colonne en texte : une
+    ' saisie qui commence par @ serait prise pour une formule.
+    Set known = CreateObject("Scripting.Dictionary")
+    known.CompareMode = vbTextCompare
+    lastI = LastUsedRow(wsI, 1)
+    For r = 2 To lastI
+        d = Trim$(CStr(wsI.Cells(r, 1).Value))
+        If Len(d) > 0 Then known(d) = True
+    Next r
+    Application.ScreenUpdating = False
+    wsI.Columns(1).NumberFormat = "@"
+    For Each key In doms.Keys
+        If Not known.Exists("@" & CStr(key)) And Not known.Exists("*@" & CStr(key)) Then
+            lastI = lastI + 1
+            wsI.Cells(lastI, 1).Value = "@" & CStr(key)
+            wsI.Cells(lastI, 2).Value = A("(domaine entier)")
+            wsI.Cells(lastI, 3).NumberFormat = "dd/mm/yyyy"
+            wsI.Cells(lastI, 3).Value = Date
+        End If
+    Next key
+    ' Lignes de ces domaines : Jamais.
+    For r = 2 To last
+        If Len(CoveredBy(doms, DomainOf(CellText(data, r, cEmail)))) > 0 Then
+            If Not IsSettled(CellText(data, r, cStatus)) Then
+                ws.Cells(r, cCreate).Value = CHOICE_NEVER
+                n = n + 1
+            End If
+        End If
+    Next r
+    Application.ScreenUpdating = True
+    ShowStatus doms.Count & A(" domaine(s) ignor~e(s), ") & n & A(" ligne(s) pass~ee(s) ~a Jamais.")
+End Sub
+
+' Domaine d'une adresse ("" si illisible).
+Private Function DomainOf(ByVal adr As String) As String
+    Dim p As Long, d As String
+    adr = LCase$(Trim$(adr))
+    p = InStrRev(adr, "@")
+    If p < 2 Then Exit Function
+    d = Mid$(adr, p + 1)
+    If InStr(d, ".") < 2 Or InStr(d, " ") > 0 Then Exit Function
+    DomainOf = d
+End Function
+
+' Domaine de la liste doms qui couvre d : d lui-meme, sinon un domaine
+' parent ("groupe.fr" couvre "filiale.groupe.fr"). "" si aucun.
+Private Function CoveredBy(ByVal doms As Object, ByVal d As String) As String
+    Do While InStr(d, ".") > 0
+        If doms.Exists(d) Then
+            CoveredBy = d
+            Exit Function
+        End If
+        d = Mid$(d, InStr(d, ".") + 1)
+    Loop
+End Function
+
+' Messagerie grand public (gmail.com, orange.fr...) : nom principal du
+' domaine dans PUBLIC_DOMAINS.
+Private Function IsPublicDomain(ByVal d As String) As Boolean
+    Dim labels() As String, n As Long, reg As String
+    labels = Split(LCase$(d), ".")
+    n = UBound(labels)
+    If n < 1 Then Exit Function
+    reg = labels(n - 1)
+    If n >= 2 Then
+        Select Case reg
+            Case "co", "com", "net", "org", "ac", "gouv", "gov", "edu", "ne", "or"
+                reg = labels(n - 2)
+        End Select
+    End If
+    IsPublicDomain = (InStr(1, PUBLIC_DOMAINS, "|" & reg & "|", vbTextCompare) > 0)
+End Function
+
+' Lignes (numeros) de la selection sur la feuille Contacts : lignes de
+' donnees visibles seulement (un filtre peut masquer des lignes).
+Private Function SelectedRows(ByVal ws As Worksheet) As Collection
+    Dim res As New Collection, seen As Object, sel As Range, colRng As Range, vis As Range
+    Dim ar As Range, cl As Range, last As Long, nCells As Long, rowHidden As Boolean
+    Set SelectedRows = res
+    If TypeName(Selection) <> "Range" Then Exit Function
+    last = LastDataRow(ws)
+    If last < 2 Then Exit Function
+    On Error Resume Next
+    Set sel = Intersect(Selection.EntireRow, ws.Range(ws.Cells(2, 1), ws.Cells(last, 1)).EntireRow)
+    If sel Is Nothing Then Exit Function
+    Set colRng = Nothing
+    Set colRng = Intersect(sel, ws.Columns(1))
+    If colRng Is Nothing Then Exit Function
+    ' Une seule cellule : SpecialCells porterait sur toute la feuille.
+    ' (valeurs lues dans des variables AVANT les tests : voir PIEGE VBA)
+    nCells = 0
+    nCells = colRng.Cells.Count
+    If nCells = 1 Then
+        rowHidden = True
+        rowHidden = colRng.EntireRow.Hidden
+        If Not rowHidden Then res.Add colRng.Row
+        Exit Function
+    End If
+    Set vis = Nothing
+    Set vis = colRng.SpecialCells(XL_VISIBLE)
+    On Error GoTo 0
+    If vis Is Nothing Then Exit Function
+    Set seen = CreateObject("Scripting.Dictionary")
+    For Each ar In vis.Areas
+        For Each cl In ar.Cells
+            If Not seen.Exists(cl.Row) Then
+                seen.Add cl.Row, True
+                res.Add cl.Row
+            End If
+        Next cl
+    Next ar
+End Function
+
+'=============================================================================
+' NOUVELLE ANALYSE : demandee a Outlook par le canal de commandes (note
+' "TOOLKIT|CONTACT_SCAN|horodatage" du dossier Notes\ClassicOutlook-Toolkit,
+' surveille par ThisOutlookSession v10.21). Outlook accuse reception dans
+' le registre (valeur RemoteAck = "horodatage|etat" ; QUEUED : analyse
+' programmee ; BUSY : une analyse tourne deja ; NODEFER : modDefer trop
+' ancien), puis relit les boites de la derniere analyse, depuis la derniere
+' analyse, sans question (rien de memorise : ses deux questions), et
+' remplit ce classeur. L'accuse est lu dans le registre, JAMAIS en
+' rappelant Outlook : s'il pose une question a ce moment-la, un appel
+' d'Excel resterait en attente (message "en attente d'une action OLE").
+' Controle ACK_FIRST_SEC s apres l'envoi, puis encore ACK_SECOND_SEC s plus
+' tard ; toujours rien : Outlook n'a pas pris la demande, message.
+'=============================================================================
+Public Sub NewScan()
+    Dim ol As Object, why As String
+    StopStatusTimer
+    Set ol = GetOutlook()
+    If ol Is Nothing Then Exit Sub
+    If Not SendOutlookCommand(ol, CMD_SCAN, why) Then
+        MsgBox A("Outlook n'a pas re~cu la demande : ") & why & vbCrLf & vbCrLf & _
+               A("En attendant, dans Outlook : onglet Contacts > Avanc~e > Contacts ~a cr~eer depuis les mails."), _
+               vbExclamation, APP_TITLE
+        Exit Sub
+    End If
+    ScheduleAckCheck
+    ShowStatus A("Analyse demand~ee ~a Outlook (m~xmes bo~ites, depuis la derni~fre analyse) : ") & _
+               A("la liste sera mise ~a jour ~a la fin.")
+End Sub
+
+' Ecrit la commande dans la note unique du dossier de commandes (creee si le
+' dossier est vide). False + raison dans why si impossible.
+Private Function SendOutlookCommand(ByVal ol As Object, ByVal cmd As String, ByRef why As String) As Boolean
+    Dim notesFld As Object, fld As Object, itm As Object, stamp As String
+    why = ""
+    On Error Resume Next
+    Set notesFld = Nothing
+    Set notesFld = ol.Session.GetDefaultFolder(OL_FOLDER_NOTES)
+    If notesFld Is Nothing Then
+        why = A("dossier Notes d'Outlook inaccessible.")
+        Exit Function
+    End If
+    Set fld = Nothing
+    Set fld = notesFld.Folders(CMD_FOLDER_NAME)
+    If fld Is Nothing Then
+        why = A("le dossier de commandes n'existe pas (ThisOutlookSession pas ~a jour dans Outlook, ou Outlook ~a red~emarrer).")
+        Exit Function
+    End If
+    Set itm = Nothing
+    Set itm = fld.Items.GetFirst
+    If itm Is Nothing Then
+        Err.Clear
+        Set itm = fld.Items.Add(OL_NOTE_ITEM)
+    End If
+    If itm Is Nothing Then
+        why = A("cr~eation de la note de commande impossible.")
+        Exit Function
+    End If
+    stamp = Format$(Now, "yyyymmddhhnnss") & "-" & Format$(Int(Timer * 1000) Mod 1000, "000")
+    Err.Clear
+    itm.Body = "TOOLKIT|" & cmd & "|" & stamp
+    itm.Save
+    If Err.Number <> 0 Then
+        why = A("~ecriture de la note de commande impossible (erreur ") & Err.Number & ")."
+        Err.Clear
+        Exit Function
+    End If
+    mCmdStamp = stamp
+    mAckTries = 0
+    SendOutlookCommand = True
+End Function
+
+Private Sub ScheduleAckCheck()
+    On Error Resume Next
+    CancelAckCheck
+    mAckAt = Now + TimeSerial(0, 0, ACK_FIRST_SEC)
+    Application.OnTime mAckAt, "'" & ThisWorkbook.Name & "'!CheckCommandAck"
+End Sub
+
+Private Sub CancelAckCheck()
+    On Error Resume Next
+    If mAckAt <> 0 Then Application.OnTime mAckAt, "'" & ThisWorkbook.Name & "'!CheckCommandAck", , False
+    mAckAt = 0
+End Sub
+
+' Echeance (Application.OnTime) : Outlook a-t-il accuse reception de la
+' commande (registre) ?
+Public Sub CheckCommandAck()
+    Dim ack As String, state As String
+    On Error Resume Next
+    mAckAt = 0
+    If Len(mCmdStamp) = 0 Then Exit Sub
+    ack = GetSetting(REG_APP, REG_SECTION, REG_REMOTE_ACK, "")
+    If Left$(ack, Len(mCmdStamp) + 1) = mCmdStamp & "|" Then
+        state = Mid$(ack, Len(mCmdStamp) + 2)
+        mCmdStamp = ""
+        If StrComp(state, "BUSY", vbTextCompare) = 0 Then
+            ShowStatus A("Une analyse est d~ej~a en cours dans Outlook : attendez son r~esultat.")
+        ElseIf StrComp(state, "NODEFER", vbTextCompare) = 0 Then
+            StopStatusTimer
+            MsgBox A("Outlook a re~cu la demande mais ne peut pas lancer l'analyse : modDefer v1.19 n'est pas encore coll~e ") & _
+                   A("dans Outlook (voir LISEZMOI).") & vbCrLf & vbCrLf & _
+                   A("En attendant, dans Outlook : onglet Contacts > Avanc~e > Contacts ~a cr~eer depuis les mails."), _
+                   vbExclamation, APP_TITLE
+        End If
+        Exit Sub
+    End If
+    mAckTries = mAckTries + 1
+    If mAckTries < 2 Then
+        mAckAt = Now + TimeSerial(0, 0, ACK_SECOND_SEC)
+        Application.OnTime mAckAt, "'" & ThisWorkbook.Name & "'!CheckCommandAck"
+        Exit Sub
+    End If
+    ' Aucun accuse : Outlook n'a pas pris la demande.
+    mCmdStamp = ""
+    StopStatusTimer
+    MsgBox A("Outlook n'a pas pris la demande d'analyse. Deux causes possibles :") & vbCrLf & vbCrLf & _
+           A(" - ThisOutlookSession v10.21 et modDefer v1.19 ne sont pas encore coll~es dans Outlook (voir LISEZMOI) ;") & vbCrLf & _
+           A(" - Outlook n'~ecoute plus le canal de commandes : onglet Maintenance > R~einitialiser, ou red~emarrez Outlook.") & _
+           vbCrLf & vbCrLf & _
+           A("En attendant, dans Outlook : onglet Contacts > Avanc~e > Contacts ~a cr~eer depuis les mails."), _
+           vbExclamation, APP_TITLE
+End Sub
+
+'=============================================================================
+' MAIL D'ORIGINE
+'=============================================================================
+Public Sub OpenSourceMail()
+    Dim ws As Worksheet
+    StopStatusTimer
+    Set ws = SelectionSheet()
+    If ws Is Nothing Then Exit Sub
+    If Not LoadCols(ws, True) Then Exit Sub
+    If ActiveCell.Row < 2 Or ActiveCell.Row > LastDataRow(ws) Then
+        ShowStatus A("S~electionnez une ligne de la liste.")
+        Exit Sub
+    End If
+    OpenMailOfRow ws, ActiveCell.Row
+End Sub
+
+Private Sub OpenMailOfRow(ByVal ws As Worksheet, ByVal r As Long)
+    Dim ol As Object, itm As Object, eid As String, sid As String
+    If cEid = 0 Or cSid = 0 Then
+        MsgBox A("Colonnes _EntryID / _StoreID absentes : relancez l'analyse depuis Outlook."), _
+               vbExclamation, APP_TITLE
+        Exit Sub
+    End If
+    eid = Trim$(CStr(ws.Cells(r, cEid).Value))
+    sid = Trim$(CStr(ws.Cells(r, cSid).Value))
+    If Len(eid) = 0 Then
+        ShowStatus A("Aucun mail associ~e ~a cette ligne.")
+        Exit Sub
+    End If
+    Set ol = GetOutlook()
+    If ol Is Nothing Then Exit Sub
+    On Error Resume Next
+    Set itm = Nothing
+    Set itm = ol.Session.GetItemFromID(eid, sid)
+    If itm Is Nothing Then
+        On Error GoTo 0
+        MsgBox A("Mail introuvable : il a ~et~e d~eplac~e ou supprim~e depuis l'analyse. ") & _
+                 A("Une nouvelle analyse retrouvera le mail le plus r~ecent."), vbInformation, APP_TITLE
+        Exit Sub
+    End If
+    itm.Display
+    Err.Clear
+End Sub
+
+'=============================================================================
+' NAVIGATION
+'=============================================================================
+Public Sub ShowList()
+    GoSheet SH_MAIN
+End Sub
+
+Public Sub ShowIgnored()
+    GoSheet A("Ignor~es")
+End Sub
+
+Public Sub ShowHelp()
+    GoSheet SH_HELP
+End Sub
+
+Private Sub GoSheet(ByVal nm As String)
+    Dim ws As Worksheet
+    Set ws = SheetByName(nm)
+    If ws Is Nothing Then
+        ShowStatus A("Feuille absente : ") & nm
+        Exit Sub
+    End If
+    ws.Visible = xlSheetVisible
+    ws.Activate
+End Sub
+
+'=============================================================================
+' OUTILS
+'=============================================================================
+Private Function SheetByName(ByVal nm As String) As Worksheet
+    Dim ws As Worksheet
+    For Each ws In ThisWorkbook.Worksheets
+        If StrComp(ws.Name, nm, vbTextCompare) = 0 Then
+            Set SheetByName = ws
+            Exit Function
+        End If
+    Next ws
+End Function
+
+Private Function MainSheet() As Worksheet
+    Set MainSheet = SheetByName(SH_MAIN)
+    If MainSheet Is Nothing Then
+        MsgBox A("Feuille Contacts absente : lancez l'analyse depuis Outlook, elle la recr~eera."), _
+               vbExclamation, APP_TITLE
+    End If
+End Function
+
+Private Function ListsSheet() As Worksheet
+    Set ListsSheet = SheetByName(SH_LISTS)
+End Function
+
+' Feuille Contacts, active (les actions sur la selection s'y appliquent).
+Private Function SelectionSheet() As Worksheet
+    Dim ws As Worksheet
+    Set ws = MainSheet()
+    If ws Is Nothing Then Exit Function
+    If Not ActiveSheet Is ws Then
+        ws.Activate
+        ShowStatus A("S~electionnez les lignes dans cette feuille, puis recommencez.")
+        Exit Function
+    End If
+    Set SelectionSheet = ws
+End Function
+
+' Colonnes relues par leur en-tete exact. Indispensables : Creer, Prenom,
+' Nom, E-mail, Dossier de destination, Statut.
+Private Function LoadCols(ByVal ws As Worksheet, ByVal verbose As Boolean) As Boolean
+    Dim hdr As Variant, c As Long, nm As String
+    cCreate = 0: cFirst = 0: cLast = 0: cEmail = 0: cCompany = 0: cTitle = 0: cPhone = 0
+    cMobile = 0: cFolder = 0: cLastDate = 0: cSubject = 0: cStatus = 0: cEid = 0: cSid = 0: cMax = 0
+    cCardEid = 0: cCardSid = 0
+    hdr = ws.Range(ws.Cells(1, 1), ws.Cells(1, HEADER_SCAN_COLS)).Value
+    For c = 1 To HEADER_SCAN_COLS
+        nm = Trim$(CStr(hdr(1, c)))
+        If Len(nm) > 0 Then
+            Select Case True
+                Case SameText(nm, A("Cr~eer")):                  cCreate = c
+                Case SameText(nm, A("Pr~enom")):                 cFirst = c
+                Case SameText(nm, "Nom"):                        cLast = c
+                Case SameText(nm, "E-mail"):                     cEmail = c
+                Case SameText(nm, A("Soci~et~e")):               cCompany = c
+                Case SameText(nm, "Fonction"):                   cTitle = c
+                Case SameText(nm, A("T~el~ephone")):             cPhone = c
+                Case SameText(nm, "Mobile"):                     cMobile = c
+                Case SameText(nm, "Dossier de destination"):     cFolder = c
+                Case SameText(nm, "Dernier mail"):               cLastDate = c
+                Case SameText(nm, "Objet du dernier mail"):      cSubject = c
+                Case SameText(nm, "Statut"):                     cStatus = c
+                Case SameText(nm, "_EntryID"):                   cEid = c
+                Case SameText(nm, "_StoreID"):                   cSid = c
+                Case SameText(nm, "_FicheID"):                   cCardEid = c
+                Case SameText(nm, "_FicheStoreID"):              cCardSid = c
+            End Select
+            If c > cMax Then cMax = c
+        End If
+    Next c
+    If cCreate = 0 Or cFirst = 0 Or cLast = 0 Or cEmail = 0 Or cFolder = 0 Or cStatus = 0 Then
+        If verbose Then
+            MsgBox A("En-t~xtes de la feuille Contacts non reconnus (Cr~eer, Pr~enom, Nom, E-mail, ") & _
+                     A("Dossier de destination, Statut). Relancez l'analyse depuis Outlook pour les r~e~ecrire."), _
+                   vbExclamation, APP_TITLE
+        End If
+        Exit Function
+    End If
+    LoadCols = True
+End Function
+
+Private Function SameText(ByVal x As String, ByVal y As String) As Boolean
+    SameText = (StrComp(x, y, vbTextCompare) = 0)
+End Function
+
+' Derniere ligne non vide (colonne E-mail), lignes masquees par un filtre
+' comprises (End(xlUp) s'arreterait a la derniere ligne VISIBLE).
+Private Function LastDataRow(ByVal ws As Worksheet) As Long
+    If cEmail > 0 Then
+        LastDataRow = LastUsedRow(ws, cEmail)
+    Else
+        LastDataRow = LastUsedRow(ws, 1)
+    End If
+End Function
+
+' Derniere ligne non vide de la colonne col (1 si aucune), lignes masquees
+' par un filtre comprises.
+Private Function LastUsedRow(ByVal ws As Worksheet, ByVal col As Long) As Long
+    Dim r As Long
+    r = ws.UsedRange.Row + ws.UsedRange.Rows.Count - 1
+    Do While r > 1
+        If Len(Trim$(CStr(ws.Cells(r, col).Value))) > 0 Then Exit Do
+        r = r - 1
+    Loop
+    LastUsedRow = r
+End Function
+
+Private Function CellText(ByRef data As Variant, ByVal r As Long, ByVal c As Long) As String
+    Dim v As Variant
+    If c < 1 Then Exit Function
+    v = data(r, c)
+    If IsError(v) Or IsEmpty(v) Then Exit Function
+    CellText = Trim$(CStr(v))
+    If Left$(CellText, 1) = "'" Then CellText = Mid$(CellText, 2)
+End Function
+
+Private Function DateText(ByRef data As Variant, ByVal r As Long, ByVal c As Long) As String
+    Dim v As Variant
+    If c < 1 Then Exit Function
+    v = data(r, c)
+    If IsDate(v) Then DateText = Format$(CDate(v), "dd/mm/yyyy")
+End Function
+
+' Libelles des dossiers de destination (_Listes, colonne A).
+Private Function FolderLabels() As Collection
+    Dim res As New Collection, wsL As Worksheet, last As Long, r As Long, s As String
+    Set FolderLabels = res
+    Set wsL = ListsSheet()
+    If wsL Is Nothing Then Exit Function
+    last = wsL.Cells(wsL.Rows.Count, 1).End(xlUp).Row
+    For r = 2 To last
+        s = Trim$(CStr(wsL.Cells(r, 1).Value))
+        If Len(s) > 0 Then res.Add s
+    Next r
+End Function
+
+' Reglage recopie par Outlook dans _Listes (ligne n, colonne H).
+Private Function ListSetting(ByVal n As Long) As String
+    Dim wsL As Worksheet
+    Set wsL = ListsSheet()
+    If wsL Is Nothing Then Exit Function
+    ListSetting = Trim$(CStr(wsL.Cells(n, 8).Value))
+End Function
+
+Private Function GetOutlook() As Object
+    On Error Resume Next
+    Set GetOutlook = GetObject(, "Outlook.Application")
+    On Error GoTo 0
+    If GetOutlook Is Nothing Then
+        MsgBox A("Outlook n'est pas ouvert. Ouvrez Outlook, puis recommencez."), vbExclamation, APP_TITLE
+    End If
+End Function
+
+Private Function Shorten(ByVal s As String, ByVal n As Long) As String
+    If Len(s) > n Then
+        Shorten = Left$(s, n - 3) & "..."
+    Else
+        Shorten = s
+    End If
+End Function
+
+'=============================================================================
+' BARRE D'ETAT : message efface apres STATUS_TIMEOUT_SEC. Toute echeance
+' (Application.OnTime) est annulee a la fermeture du classeur, sinon Excel
+' le rouvrirait pour l'executer : ThisWorkbook appelle CancelStatusClear.
+'=============================================================================
+Private Sub ShowStatus(ByVal msg As String)
+    On Error Resume Next
+    StopStatusTimer
+    Application.StatusBar = APP_TITLE & " : " & msg
+    mStatusAt = Now + TimeSerial(0, 0, STATUS_TIMEOUT_SEC)
+    Application.OnTime mStatusAt, "'" & ThisWorkbook.Name & "'!ClearStatus"
+End Sub
+
+Public Sub ClearStatus()
+    On Error Resume Next
+    mStatusAt = 0
+    Application.StatusBar = False
+End Sub
+
+' Echeance de la barre d'etat annulee (avant chaque action du ruban).
+Private Sub StopStatusTimer()
+    On Error Resume Next
+    If mStatusAt <> 0 Then
+        Application.OnTime mStatusAt, "'" & ThisWorkbook.Name & "'!ClearStatus", , False
+        Application.StatusBar = False
+    End If
+    mStatusAt = 0
+End Sub
+
+' Fermeture du classeur (ThisWorkbook) : toutes les echeances du module.
+Public Sub CancelStatusClear()
+    StopStatusTimer
+    CancelAckCheck
+End Sub
+
+'=============================================================================
+' A() : decodage des marqueurs d'accent (meme table que modConfig.A()).
+'=============================================================================
+Private Function A(ByVal s As String) As String
+    Dim out As String, i As Long, n As Long, ch As String
+    n = Len(s)
+    i = 1
+    Do While i <= n
+        ch = Mid$(s, i, 1)
+        If ch = "~" And i < n Then
+            Select Case Mid$(s, i + 1, 1)
+                Case "e": out = out & ChrW$(233): i = i + 2
+                Case "f": out = out & ChrW$(232): i = i + 2
+                Case "a": out = out & ChrW$(224): i = i + 2
+                Case "E": out = out & ChrW$(201): i = i + 2
+                Case "i": out = out & ChrW$(238): i = i + 2
+                Case "o": out = out & ChrW$(244): i = i + 2
+                Case "x": out = out & ChrW$(234): i = i + 2
+                Case "c": out = out & ChrW$(231): i = i + 2
+                Case "u": out = out & ChrW$(251): i = i + 2
+                Case "U": out = out & ChrW$(249): i = i + 2
+                Case "A": out = out & ChrW$(226): i = i + 2
+                Case "y": out = out & ChrW$(239): i = i + 2
+                Case "I": out = out & ChrW$(206): i = i + 2
+                Case Else
+                    out = out & ch
+                    i = i + 1
+            End Select
+        Else
+            out = out & ch
+            i = i + 1
+        End If
+    Loop
+    A = out
+End Function

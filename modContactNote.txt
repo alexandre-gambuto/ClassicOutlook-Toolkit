@@ -1,0 +1,103 @@
+Option Explicit
+
+'=============================================================================
+' modContactNote v1.1  (2026-11-16)
+' v1.1 (2026-11-16) : audit 11/2026 - F7-14 : insertion dans la section
+'   "=== JOURNAL ===" partagee avec modContactEnrich
+'   (modContactCommon.JournalInsert). Comportement inchange.
+' Purpose (EN): per-person journal. ContactAddNote prepends a dated entry
+'   ("[dd/mm/yyyy] text") under a "=== JOURNAL ===" section at the TOP of the
+'   Notes of the selected (explorer) or open (inspector) contact card. The
+'   section is created on first use; everything below (archived signatures,
+'   old notes) is preserved. The card is saved immediately.
+'
+' Journal par personne : ContactAddNote ajoute une entree datee en tete d'une
+' section "=== JOURNAL ===" dans les notes de la fiche contact selectionnee
+' (explorateur) ou ouverte (inspecteur). La section est creee au premier
+' usage ; tout ce qui est dessous (signatures archivees, anciennes notes)
+' est conserve. La fiche est ENREGISTREE aussitot (ajout pur, rien d'ecrase),
+' et la note se synchronise partout ou la fiche se synchronise (iPhone...).
+'
+' SUB PUBLIQUE (epinglable au QAT / ruban) : ContactAddNote
+'
+' Dependances : modConfig (T, A), modDebugLog, modCommon (SetStatus),
+'   modContactCommon v1.1+ (JournalInsert).
+' Aucune cle config.ini.
+'=============================================================================
+
+Private Const MOD_NAME As String = "ContNote"
+Private Const MOD_VERSION As String = "v1.1 - 2026-11-16"
+
+' v1.1 : marqueur de section "=== JOURNAL ===" dans modContactCommon.
+
+'=============================================================================
+' ModVersion - version REELLEMENT chargee dans le VBE.
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'=============================================================================
+' ContactAddNote  (epinglable au QAT / ruban)
+'=============================================================================
+Public Sub ContactAddNote()
+    Dim errNo As Long, errDesc As String
+    On Error GoTo ErrH
+
+    Dim ct As Outlook.ContactItem
+    Set ct = SourceContact()
+    If ct Is Nothing Then
+        MsgBox T("S~electionne ou ouvre d'abord une fiche contact.", _
+                 "Select or open a contact card first."), vbInformation, UiTitle()
+        Exit Sub
+    End If
+
+    Dim txt As String
+    txt = Trim$(InputBox(T("Note pour ", "Note for ") & ct.FullName & " :" & vbCrLf & vbCrLf & _
+                         T("(ajout~ee dat~ee en t~xte du journal de la fiche)", _
+                           "(added with today's date at the top of the card's journal)"), UiTitle()))
+    If Len(txt) = 0 Then Exit Sub
+
+    Dim entry As String
+    entry = "[" & Format$(Date, "dd/mm/yyyy") & "] " & txt
+    ' Insertion juste sous la ligne du marqueur (section creee si absente).
+    ct.Body = modContactCommon.JournalInsert(ct.Body, entry)
+    ct.Save
+
+    modDebugLog.DInfo MOD_NAME, "Note ajoutee : " & ct.FullName
+    modCommon.SetStatus MOD_NAME, T("Note ajout~ee ~a la fiche ", "Note added to the card of ") & ct.FullName
+    Exit Sub
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    On Error Resume Next
+    modDebugLog.DError MOD_NAME, "ContactAddNote err " & errNo & " - " & errDesc
+    MsgBox T("Erreur : ", "Error: ") & errNo & " - " & errDesc, vbExclamation, UiTitle()
+End Sub
+
+'=============================================================================
+' Fiche source : inspecteur ouvert, sinon selection de l'explorateur.
+'=============================================================================
+Private Function SourceContact() As Outlook.ContactItem
+    On Error Resume Next
+    Dim insp As Outlook.Inspector
+    Set insp = Application.ActiveInspector
+    If Not insp Is Nothing Then
+        If TypeName(insp.CurrentItem) = "ContactItem" Then
+            Set SourceContact = insp.CurrentItem
+            Exit Function
+        End If
+    End If
+    Dim sel As Outlook.Selection
+    Set sel = Application.ActiveExplorer.Selection
+    If Not sel Is Nothing Then
+        If sel.Count >= 1 Then
+            If TypeName(sel.Item(1)) = "ContactItem" Then Set SourceContact = sel.Item(1)
+        End If
+    End If
+    Err.Clear
+End Function
+
+Private Function UiTitle() As String
+    UiTitle = T("Note contact", "Contact note")
+End Function

@@ -1,0 +1,10 @@
+Option Explicit
+
+'=============================================================================
+' Module de la FEUILLE "Suivi" (classeur Suivi des mails.xlsm) - v7
+' VOLONTAIREMENT VIDE depuis la v7 (2026-10-05) : les liens cliquables des
+' anciennes colonnes d'action n'existent plus, tout passe par l'onglet de
+' ruban "Suivi des mails" et les evenements sont branches dans ThisWorkbook.
+' A coller tel quel dans le module de la feuille (VBE Excel -> double-clic
+' sur "Suivi") pour remplacer l'ancien code v6.
+'=============================================================================

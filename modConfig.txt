@@ -1,0 +1,2262 @@
+Option Explicit
+
+'=============================================================================
+' modConfig v3.19
+'
+' v3.19 (2026-12-28) : MOTEUR AU CHOIX, VBA ou complement C# (COM), jamais les
+'   deux. Cle Moteur de config.ini : VBA (defaut) ou COM. Avec COM, tout le
+'   projet VBA dort : aucun evenement, aucune minuterie (ThisOutlookSession
+'   v10.25, modDefer v1.22, modDevTools v8.2) ; rien a supprimer, rien a
+'   reimporter. Le complement lit la meme ligne du meme fichier et dort dans
+'   le cas contraire.
+'   Le choix est fait une fois par session d'Outlook : changer la ligne agit
+'   au prochain demarrage. Il est note dans le registre (Toolkit\Engine\Vba =
+'   "numero de processus|awake" ou "|asleep") pour survivre a un Ctrl+S dans
+'   l'editeur VBA. Deux filets : le complement actif y ecrit aussi sa marque
+'   (Toolkit\Engine\Com) et le VBA s'endort s'il la trouve, meme quand
+'   config.ini est illisible au demarrage ; le complement attend la marque
+'   "asleep" du VBA avant de lancer ses automatismes.
+'   Nouveaux : EngineIsVba, EngineAsleepNotice, EngineRelease.
+'
+' v3.18 (2026-11-16) : audit 11/2026 - F2-08, F2-02, F5-15, F10-03, F10-02,
+'   F10-12, F6-04, F4-07 :
+'   (a) CfgL : une valeur numerique trop grande (ou un nombre mal ecrit) ne
+'   coupe plus le chargement de toute la suite de config.ini : la cle
+'   fautive prend sa valeur par defaut et est signalee UNE fois au journal
+'   (nom de cle, valeur lue). Meme signalement pour CfgB (valeur ni oui ni
+'   non). Fichier absent : un seul essai de lecture par chargement (plus de
+'   Dir() a chaque Cfg).
+'   (b) Defauts alignes sur les vrais classeurs : "Suivi des mails.xlsm" et
+'   "Suivi des Campagnes.xlsm".
+'   (c) Nouvelles cles et getters : ToastOnManualFiling (0),
+'   BirthdayCalendarFocusFirst (0), OutlookDefaultSlot (30) ; chemin du
+'   fichier des echeances du suivi (DueCachePath) ; niveau de journal lu
+'   sans LoadConfig (ConfiguredLogLevel, pour modDebugLog).
+'   (d) integration : constante MOD_VERSION alignee sur l'en-tete
+'   (elle annoncait encore v3.17) ; en-tete de CampaignWorkbookFilename
+'   corrige (nouveau defaut).
+'
+' v3.17 (2026-10-25) : EMPLACEMENT DE L'OUTIL. Fin du chemin fixe
+'   <Bureau>\Macro VBA\Outlook. L'outil vit dans UN dossier
+'   "ClassicOutlook-Toolkit" (ToolkitDir) : config.ini a sa racine,
+'   Classeurs\ (classeurs Excel), Sorties\ (debug.log, exports,
+'   Sauvegardes\), Ressources\ (son), Code\ (sources a coller).
+'   Recherche au premier appel, dans l'ordre : dossier memorise (registre
+'   HKCU, ClassicOutlookToolkit\Paths\ToolkitDir) s'il contient config.ini ;
+'   dossier "ClassicOutlook-Toolkit" contenant config.ini a la racine puis
+'   un niveau sous la racine de OneDrive Entreprise, OneDrive perso,
+'   OneDrive et du Bureau (ex. <OneDrive>\Atelier VBA\ClassicOutlook-Toolkit),
+'   memorise des qu'il est trouve ; dossier memorise sans config.ini ;
+'   ancien emplacement <Bureau>\Macro VBA\Outlook, meme sans config.ini
+'   (reconnu tel quel, tout a plat, classeurs a la racine du Bureau, jamais
+'   memorise, y compris via SetToolkitFolder) ; a defaut
+'   <Bureau>\ClassicOutlook-Toolkit (premiere installation). Le dossier
+'   memorise est relu par les classeurs Excel (modSuiviTemps,
+'   modMailAnalytics). Macro SetToolkitFolder pour le designer a la main.
+'   Nouveaux getters ToolkitDir(), WorkbooksDir(), IsLegacyLayout(),
+'   ToolkitDirRemembered(). MacroVBADir() = dossier des SORTIES
+'   (<outil>\Sorties), nom conserve pour ses 20 appelants. Classeurs par
+'   defaut dans <outil>\Classeurs ; VBADir() par defaut <outil>\Code.
+'   Valeurs de config.ini : jeton %TOOLKIT% = dossier de l'outil, %NOM% =
+'   variable d'environnement Windows (ex. %OneDriveConsumer%) ; jeton
+'   inconnu laisse tel quel. Ex. InboxAlertSound1=%TOOLKIT%\Ressources\x.wav
+'
+' v3.16 (2026-10-24) : classeur des campagnes (modMailCampaign v12).
+'   Cles CampaignWorkbookFilename (defaut "Suivi des Campagnes.xlsm" depuis v3.18),
+'   CampaignWorkbookPath (chemin complet si le classeur n'est pas a la racine
+'   du Bureau) et CampaignDefaultAccount (adresse du compte d'envoi quand une
+'   campagne n'en precise pas). Getters EnsureLoaded-safe :
+'   CampaignWorkbookFilename(), CampaignWorkbookPath(), CampaignDefaultAccount().
+'   Meme logique de chemin que MailTrackingPath (racine du Bureau par defaut).
+'
+' v3.15 (2026-08-18) : alertes nouveau mail par boite (modInboxAlert).
+'   Globales g_InboxAlert* + getters EnsureLoaded-safe : InboxAlertEnabled(),
+'   InboxAlertUnreadOnly(), InboxAlertSkipIfForeground(), InboxAlertGroupMs(),
+'   InboxAlertDurationMs(), InboxAlertDefaultColor(), InboxAlertDefaultSound().
+'   Les cles numerotees InboxAlertStoreN / ColorN / SoundN sont lues par
+'   modInboxAlert via Cfg() (pas de globale par boite).
+'
+' v3.14 (2026-07-05) : 3 getters OUBLIES par le lot v3.13 ajoutes -
+'   ProjectPrefix() / CrossPrefix() / ContractNumberLength(). modProjectTag
+'   v8.8 les appelait deja (lecture directe convertie cote consommateur
+'   mais getters non crees cote modConfig) -> erreur de compilation
+'   "Membre de methode ou de donnees introuvable". Le build verifie
+'   desormais la coherence appels <-> definitions.
+'
+' v3.13 (2026-07-05) : fin de la migration getters. 30 getters
+'   EnsureLoaded-safe ajoutes (archives, confidentialite, toasts, tag
+'   projet, tracker, suspicion, backup, signature, domaines internes...).
+'   Tous les modules consommateurs lisent desormais la config via ces
+'   fonctions ; plus AUCUNE lecture directe de g_* hors modConfig (une
+'   lecture directe ne declenche pas EnsureLoaded et renvoie 0/"" apres
+'   un Ctrl+S VBE). Les globales g_* restent publiques (compatibilite),
+'   mais la seule voie supportee est le getter.
+'
+' v3.12 (2026-07-05) : (a) getters EnsureLoaded-safe CampaignStepSec() /
+'   CampaignBatchSize() / CampaignPauseSec() / CampaignCap() pour
+'   modMailCampaign : la lecture directe des g_Campaign* renvoyait 0 apres
+'   un Ctrl+S VBE et le repli code (5 s) etait plus RAPIDE que le defaut
+'   config (20 s) -> cadence d'envoi x4 silencieuse (meme classe de
+'   regression que v3.10/v3.11). (b) EnsureLoaded passe PUBLIC : les
+'   modules qui lisent encore des g_* en direct peuvent le poser en tete
+'   de leurs points d'entree en attendant leur getter. (c) doc : l'en-tete
+'   recommandait encore la lecture directe des globales ; la convention
+'   est LES GETTERS.
+'
+' v3.11 (2026-06-13) : getter EnsureLoaded-safe DefaultAppointmentDuration()
+'   pour modNewMeetingDefault : lecture directe de la globale -> duree a 0
+'   apres un Ctrl+S VBE (meme classe de regression que v3.10/AntiOverlap).
+'
+' v3.10 (2026-06-10) : getters EnsureLoaded-safe MeetingDuration() /
+'   ShiftMinutes() / UpShiftName() pour modAntiOverlap. FIX REGRESSION :
+'   TryShift lisait g_MeetingDuration / g_ShiftMinutes / g_UpShift en
+'   direct ; un Ctrl+S dans le VBE remet ces globales a zero -> plus
+'   aucun decalage anti-chevauchement (silencieux) jusqu'au redemarrage.
+'
+' v3.9 : COMMUTATEUR DE LANGUE UI. Ajout de la cle "Language" (FR/EN) et de la
+'   fonction T(fr, en) (a cote de A()) : choisit la chaine affichee selon
+'   g_Language, avec repli FR automatique si l'EN manque. A utiliser pour toute
+'   chaine visible, comme A(). Les modules enrobent leurs chaines UI en
+'   T(fr, en) au fil de la passe d'anonymisation.
+'
+' v3.8 : VERSION GENERIQUE (preparation open-source). Valeurs par defaut
+'   neutralisees (domaines internes, codes metier, notebooks, UserProperty
+'   de tag), ajout des cles de delimiteur de signature (SignatureBookmark /
+'   SignatureMarqueurTexte), getter ProjectCodePattern renomme depuis
+'   PatternDV. Les valeurs reelles propres a un environnement vivent
+'   uniquement dans config.ini (non versionne). Voir config.ini.example.
+'
+' v3.7 : REINTEGRATION de la fonction A() (helper accents). Elle avait
+'   disparu d'une version anterieure du module ; toute la chaine UI du
+'   projet (15+ modules) en depend -> "Sub ou Function non definie". Table
+'   de decodage reconstruite a l'identique a partir des usages reels :
+'   ~e->e aigu, ~f->e grave, ~a->a grave, ~E->E aigu, ~i->i circ, ~o->o circ.
+'
+' v3.6 : ajout des parametres de notification toast (modNotify).
+'   g_ToastEnabled, g_ToastKeptInSent, g_ToastDurationMs,
+'   g_ToastColorFiled, g_ToastColorKept, g_ToastColorText.
+'   Couleurs d'accentuation par defaut (exemple, a personnaliser).
+'
+' v3.4
+'
+' Module de configuration centralisee. Source de verite unique pour les
+' chemins et constantes utilises par plusieurs modules.
+'
+' NOUVEAU v2 : chargement d'un fichier de configuration externe
+'   <dossier de l'outil>\config.ini (v3.17 ; avant : <Bureau>\Macro VBA\Outlook)
+' Format INI simple :  cle=valeur  (une par ligne)
+'   - lignes vides ignorees
+'   - lignes commencant par ; ou # ignorees (commentaires)
+'   - lignes [Section] ignorees (parse a plat, cles globales)
+'   - espaces autour de la cle et de la valeur supprimes
+'
+' Le fichier est OPTIONNEL : si absent ou illisible, on retombe sur les
+' valeurs par defaut codees en dur ici. Aucun plantage possible.
+'
+' Comme le VBA ne peut pas se reecrire (Project Object Model bloque par
+' l'IT), config.ini est le moyen de changer les parametres sans toucher
+' au code : editer le TXT puis Maintenance > Configuration > Recharger.
+'
+' v3.4 : LoadConfig lit desormais le fichier en bloc (Input$) puis split
+'   tolerant CRLF / CR / LF. Corrige un bug silencieux ou un config.ini
+'   en LF seul etait avale comme une ligne unique (0 cle lue), les defauts
+'   codes masquant l'absence de chargement.
+'
+' Points d'entree publics (chemins) :
+'   - DesktopPath()                : chemin du Bureau (avec cache)
+'   - ToolkitDir()                 : dossier de l'outil (v3.17)
+'   - WorkbooksDir()               : <outil>\Classeurs (v3.17)
+'   - TimeTrackingPath()          : <outil>\Classeurs\Suivi de temps.xlsm
+'   - MailTrackingPath()         : <outil>\Classeurs\Suivi des mails.xlsm
+'   - CampaignWorkbookPath()      : <outil>\Classeurs\Suivi des Campagnes.xlsm (v3.16)
+'   - DueCachePath()              : <outil>\Sorties\suivi-echeances.txt (v3.18)
+'   - AppDataOutlookPath()        : %APPDATA%\Microsoft\Outlook
+'   - MacroVBADir()               : <outil>\Sorties (journal, exports, sauvegardes)
+'   - VBADir()                    : <outil>\Code
+'   - ConfigPath()                : <outil>\config.ini
+'   - SetToolkitFolder             : macro, choix manuel du dossier (v3.17)
+'   (ancien emplacement <Bureau>\Macro VBA\Outlook : comme avant v3.17)
+'
+' Points d'entree publics (config externe) :
+'   - LoadConfig()                : peuple les globales g_* (appel au boot)
+'   - Cfg(key, default)           : valeur string d'une cle INI
+'   - CfgL(key, default)          : valeur Long
+'   - CfgB(key, default)          : valeur Boolean (1/true/oui/vrai = True)
+'   - ReloadConfig()              : relit config.ini + re-peuple les g_*
+'   - ConfigLoaded()              : True si un fichier a ete charge
+'   - EnsureLoaded()              : (public v3.12) charge la config a la demande
+'   - AllConfigKeys()             : Collection des cles chargees (diagnostic)
+'
+' ARCHITECTURE (v3) : les parametres metier sont exposes comme variables
+' globales g_* (ex. g_MeetingDuration, g_InternalDomains), peuplees UNE FOIS
+' par LoadConfig au demarrage. Les modules les lisent en RAM (cout nul,
+' comme une constante en dur) au lieu de relire le dictionnaire. Tous les
+' defauts sont regroupes dans LoadConfig.
+'
+' CODES METIER (v3.2) : approche "briques de construction". L'utilisateur
+' decrit ses codes via des elements simples dans config.ini (PrefixeProjet,
+' LongueurCodeProjet, TypesOpportunite, PrefixeTransversal...). LoadConfig
+' assemble les regex (g_ProjectCodePattern...). Helpers publics, config-pilotes :
+'   - IsOpportunity / ContainsOpportunityToken
+'   - ContainsProjectCode / ScanProjectCode
+'   - FindContractCode / ContainsContractCode
+'   - ContainsCrossCode
+' Portee : DETECTION (classement + scanners de tag), VALIDATION des tags
+' (anti-faux-retag) ET CONSTRUCTION des tags. Changer un prefixe adapte
+' l'ensemble de facon coherente, detection comme tags stockes.
+'=============================================================================
+
+
+Private Const MOD_NAME As String = "Config"
+Private Const MOD_VERSION As String = "v3.19 - 2026-12-28"
+
+' =====================================================================
+' === VARIABLES DE CONFIGURATION GLOBALES =============================
+' =====================================================================
+' Peuplees UNE SEULE FOIS par LoadConfig (appele depuis
+' Application_Startup). Lues ensuite par tous les modules comme des
+' variables en RAM : aussi rapide qu'une constante en dur, mais
+' configurable via config.ini. Les valeurs par defaut sont regroupees
+' dans LoadConfig (un seul endroit a maintenir).
+'
+' Convention open-source : prefixe g_ = global de configuration.
+' LECTURE PAR GETTER (v3.12) : les modules passent par les fonctions
+' getter (ex. modConfig.MeetingDuration()), qui appellent EnsureLoaded.
+' La lecture directe d'une globale (modConfig.g_MeetingDuration) ne
+' declenche PAS le chargement et renvoie 0/"" apres un Ctrl+S VBE
+' (regressions corrigees en v3.10/v3.11/v3.12). A defaut de getter,
+' poser modConfig.EnsureLoaded en tete du point d'entree.
+'
+' Filet de securite : si un module est appele avant le boot complet
+' (rare : bouton declenche tot), EnsureLoaded recharge a la demande.
+' =====================================================================
+
+' --- Referentiels Excel (noms de fichiers et feuilles) ---
+Public g_TimeTrackingFilename As String   ' "Suivi de temps.xlsm"
+Public g_TimeTrackingSheet    As String   ' "Temps par mois"
+Public g_MailTrackingFilename As String   ' "Suivi des mails.xlsm" (v3.18 ; avant .xlsx)
+Public g_MailTrackingSheet    As String   ' "Suivi"
+Public g_CampaignWorkbookFilename As String   ' "Suivi des Campagnes.xlsm" (v3.16 ; v3.18)
+
+' --- Archivage automatique (modFolderScan) ---
+Public g_AutoArchiveFolders     As String   ' sous-dossiers Inbox a archiver, separes par |
+Public g_AutoArchiveMonths      As Long     ' seuil d'inactivite en mois
+Public g_ArchiveSubfolderName   As String   ' nom du sous-dossier d'archives
+
+' --- Coloration des reunions (modMeetingColor) ---
+Public g_InternalDomains   As String   ' "domaine1.fr|domaine2.fr"
+Public g_ExternalMeetingCategory  As String   ' nom categorie reunion externe
+Public g_InternalMeetingCategory  As String   ' nom categorie reunion interne
+
+' --- Mapping optionnel contrat -> categorie (modProjectTag) ---
+Public g_SpecialContractCode     As String   ' code contrat a mapper (vide = desactive)
+Public g_SpecialContractCategory As String   ' categorie appliquee si le contrat matche
+
+' --- Durees et decalages (RDV / anti-chevauchement) ---
+Public g_DefaultAppointmentDuration     As Long     ' duree par defaut nouveau RDV (min)
+Public g_MeetingDuration       As Long     ' duree attendue anti-chevauchement
+Public g_ShiftMinutes    As Long     ' pas de decalage si collision (min)
+Public g_OutlookDefaultSlot As Long     ' v3.18 : duree proposee par Outlook a une fiche neuve (min)
+
+' --- Suivi des mails / suspicion de reponse ---
+Public g_ReplyDelayDays  As Long     ' delai avant rappel suivi (jours)
+Public g_SuspicionThreshold     As Long     ' score declenchant
+Public g_KeywordsCap    As Long     ' plafond points mots-cles
+
+' --- Tag projet ---
+Public g_TagPageSize        As Long     ' nb projets affiches dans le picker
+
+' --- UserProperties (ATTENTION : voir warning config.ini) ---
+Public g_UpTag              As String   ' nom UserProperty du tag projet
+Public g_UpShift           As String   ' nom UserProperty decalage anti-chev
+
+' --- Backup ---
+Public g_BackupRetentionMonths As Long    ' nb de backups mensuels conserves
+
+' --- Emaileur (envoi cadence) ---
+Public g_CampaignStepSec      As Long    ' delai entre 2 livraisons (secondes)
+Public g_CampaignBatchSize As Long   ' nb d'envois avant pause longue
+Public g_CampaignPauseSec    As Long    ' pause longue entre paquets (secondes)
+Public g_CampaignCap     As Long    ' plafond dur d'envois par lancement
+Public g_CampaignDefaultAccount As String   ' compte d'envoi par defaut (v3.16, vide = compte Outlook par defaut)
+
+' --- Signature : delimiteur de signature (modSendToLLM, modMailCampaign) ---
+' SignatureBookmark : nom du signet HTML qui marque le debut de la signature
+'   (Outlook natif = "_MailAutoSig" ; un autre outil de signature peut
+'   utiliser un autre signet). Sert a tronquer le corps avant la signature.
+' SignatureMarqueurTexte : repli en texte brut (sous-chaine marquant le debut
+'   de la signature) si le signet HTML est absent. Vide par defaut.
+Public g_SignatureBookmark      As String
+Public g_SignatureTextMarker As String
+
+' --- Banniere confidentialite (couleurs HTML) ---
+Public g_ConfidTextColorPersonal As String
+Public g_ConfidBandColorPersonal As String
+Public g_ConfidTextColorPrivate As String
+Public g_ConfidBandColorPrivate As String
+Public g_ConfidTextColorConf  As String
+Public g_ConfidBandColorConf  As String
+Public g_ConfidTextColorUrgent As String
+Public g_ConfidBandColorUrgent As String
+
+' --- Notification toast (modNotify) ---
+Public g_ToastEnabled         As Boolean  ' interrupteur general des toasts
+Public g_ToastKeptInSent  As Boolean  ' toast quand mail NON deplace (OFF defaut)
+Public g_ToastDurationMs       As Long     ' duree d'affichage en millisecondes
+Public g_ToastColorFiled  As String   ' bordure : range dans dossier (turquoise)
+Public g_ToastColorKept  As String   ' bordure : reste dans envoyes (marine)
+Public g_ToastColorText  As String   ' couleur du texte (marine)
+' Couleurs par NIVEAU de toast (modUi.Toast, 2026-08-22). Distinctes de
+' Filed/Kept, qui restent propres a modReplyInPlace (classe vs conserve).
+Public g_ToastColorSuccess As String  ' action aboutie
+Public g_ToastColorInfo  As String    ' information de service
+Public g_ToastColorWarn  As String    ' action partielle / attention
+Public g_ToastColorError As String    ' echec non bloquant
+Public g_ToastOnManualFiling As Boolean  ' v3.18 : toast apres un classement MANUEL (OFF defaut)
+
+' --- Vue calendrier des anniversaires (modContactBirthday) ---
+Public g_BirthdayCalendarFocusFirst As Boolean  ' v3.18 : mise au premier plan du calendrier (OFF defaut)
+
+' --- Alertes nouveau mail par boite (modInboxAlert) ---
+Public g_InboxAlertEnabled          As Boolean  ' interrupteur ON/OFF de la fonction
+Public g_InboxAlertUnreadOnly       As Boolean  ' ignorer les mails deja lus a l'arrivee
+Public g_InboxAlertSkipIfForeground As Boolean  ' pas de toast si Outlook au premier plan
+Public g_InboxAlertGroupMs          As Long     ' fenetre de regroupement des rafales (ms)
+Public g_InboxAlertDurationMs       As Long     ' duree d'affichage du toast (ms)
+Public g_InboxAlertDefaultColor     As String   ' couleur de bordure par defaut
+Public g_InboxAlertDefaultSound     As String   ' .wav de repli (vide = pas de son)
+
+' --- Categories Outlook fonctionnelles (pack v3 : externalisees) ---
+' Avant : "Personnel", "Interne", "Commercial" en dur dans 4 modules.
+Public g_PersonalCategory      As String   ' RDV personnel (exclu tag/couleur, passe prive)
+Public g_PersonalCategoryAlt   As String   ' variante courte acceptee (ex. "Perso")
+Public g_InternalTaskCategory  As String   ' tache transversale -> categorie interne
+Public g_CommercialCategory    As String   ' opportunite -> categorie commerciale
+
+' --- Libelles metier ecrits dans le referentiel (pack v3 : externalises) ---
+' Colonne B de "Temps par mois" : jamais vide (regles WriteNewFolder).
+Public g_ContractLabelOpportunity As String  ' ex. "Opportunite CRM"
+Public g_ContractLabelDefault     As String  ' ex. "Operations commerciales et support"
+
+' --- Mots-cles "attente de reponse" (modReplySuspicion, pack v3 : config) ---
+Public g_SuspicionKeywords    As String   ' separes par | ; vide = repli VBA
+
+' --- OneNote (noms des notebooks cibles) ---
+Public g_OneNoteNotebook1   As String
+Public g_OneNoteNotebook2   As String
+Public g_OneNoteNotebook3   As String
+
+' --- Langue de l'interface (UI) ---
+' "FR" (defaut) ou "EN". Pilote la fonction T(fr, en) qui choisit la chaine
+' affichee dans les MsgBox / InputBox / StatusBar. Repli FR si une traduction
+' EN manque : le projet reste 100% fonctionnel quel que soit l'etat de l'EN.
+Public g_Language             As String
+
+' --- Logging ---
+Public g_DefaultLogLevel    As Long     ' 0=OFF 1=INFO 2=DEBUG 3=TRACE
+
+' --- API Anthropic (NE JAMAIS COMMITER : config.ini en .gitignore) ---
+Public g_AnthropicApiKey    As String
+
+' --- CODES METIER : briques de construction (config.ini) ---------------
+' Approche "briques" : l'utilisateur decrit ses codes avec des elements
+' simples (prefixe, longueur, types) ; le code assemble les regex/motifs.
+' Permet d'adapter a un autre environnement sans connaitre les regex.
+Public g_ProjectPrefix          As String  ' ex. "DOSS" (prefixe code dossier)
+Public g_ProjectCodeLength     As Long    ' ex. 4    (nb chiffres du code)
+Public g_ContractYearPrefix    As String  ' ex. "202" (decennie contrat)
+Public g_ContractNumberLength  As Long    ' ex. 5    (chiffres apres annee)
+Public g_OpportunityTypes       As String  ' ex. "OP" (types, separes par |)
+Public g_OpportunityNumberLength As Long ' ex. 4    (chiffres du numero)
+Public g_CrossPrefix     As String  ' ex. "A/A" (prefixe code transversal)
+Public g_CrossCodeLength As Long   ' ex. 1    (chiffres apres le prefixe)
+Public g_YearExclusionMin      As Long    ' ex. 2023 (4-chiffres : exclut...)
+Public g_YearExclusionMax      As Long    ' ex. 2032 (...les annees [min,max])
+
+' --- CODES METIER : patterns regex ASSEMBLES (derives, ne pas saisir) ---
+' Construits par LoadConfig a partir des briques ci-dessus. Les modules
+' (modQuickMove) lisent ces patterns prets a l'emploi.
+Public g_ProjectCodePattern  As String  ' detecte le code dossier -> capture le numero
+Public g_FourDigitPattern   As String  ' detecte 4 chiffres isoles -> capture
+Public g_ContractPattern     As String  ' detecte "20YY_NNNNN"
+Public g_DigitsPattern    As String  ' \d{N} : extrait N chiffres d'un bloc
+
+' === Config externe et emplacement de l'outil (v3.17) ===
+' Dossier de l'outil : config.ini a sa racine, puis Classeurs\, Sorties\,
+' Ressources\, Code\. Voir ToolkitDir().
+Private Const TOOLKIT_FOLDER As String = "ClassicOutlook-Toolkit"
+Private Const WORK_SUBDIR As String = "Sorties"              ' journal, exports, Sauvegardes\
+Private Const WORKBOOKS_SUBDIR As String = "Classeurs"       ' classeurs Excel
+Private Const CODE_SUBDIR As String = "Code"                 ' sources VBA (VBADir)
+Private Const LEGACY_SUBDIR As String = "Macro VBA\Outlook"  ' ancien emplacement (Bureau)
+Private Const CONFIG_FILENAME As String = "config.ini"
+' Dossier memorise (HKCU\Software\VB and VBA Program Settings), relu aussi
+' par les classeurs Excel (modSuiviTemps, modMailAnalytics).
+Private Const REG_APP_TK As String = "ClassicOutlookToolkit"
+Private Const REG_SECTION_PATHS As String = "Paths"
+Private Const REG_KEY_TOOLKITDIR As String = "ToolkitDir"
+
+' === Cache local du chemin Bureau (resolu une seule fois par session) ===
+Private mDesktopPath As String
+
+' === Cache du dossier de l'outil (v3.17, resolu une fois par session) ===
+Private mToolkitDir As String
+Private mToolkitLegacy As Boolean
+
+' === Cache du dictionnaire de config (charge a la demande) ===
+Private mCfg As Object              ' Scripting.Dictionary
+Private mCfgLoaded As Boolean       ' un fichier a-t-il ete charge ?
+Private mCfgTried As Boolean        ' v3.18 : lecture deja tentee (fichier absent compris)
+Private mGlobalsLoaded As Boolean   ' LoadConfig a-t-il deja peuple les g_ ?
+Private mBadKeys As Object          ' v3.18 : cles a valeur invalide deja signalees
+
+' === Moteur actif (v3.19) : VBA ou complement C# - voir EngineIsVba ===
+' Echange avec le complement par le registre des reglages VBA (GetSetting) :
+' ne renommer ni la zone, ni les cles, ni les deux mots sans le C#.
+Private Const REG_APP_ENGINE As String = "Toolkit"
+Private Const REG_SECTION_ENGINE As String = "Engine"
+Private Const REG_KEY_VBA As String = "Vba"         ' "<processus>|awake" ou "<processus>|asleep"
+Private Const REG_KEY_COM As String = "Com"         ' "<processus>" : complement actif
+Private Const MARK_AWAKE As String = "awake"
+Private Const MARK_ASLEEP As String = "asleep"
+Private Const ENGINE_UNKNOWN As Long = 0
+Private Const ENGINE_VBA As Long = 1
+Private Const ENGINE_COM As Long = 2
+Private Declare PtrSafe Function GetCurrentProcessId Lib "kernel32" () As Long
+Private mEngine As Long             ' choix de la session (ENGINE_UNKNOWN = pas encore lu)
+Private mAsleepTold As Boolean      ' message "VBA en sommeil" deja montre (EngineAsleepNotice)
+
+' v3.18 : defauts partages avec un autre module (un seul endroit).
+Private Const DEFAULT_LOG_LEVEL As Long = 1                       ' INFO
+Private Const DUE_CACHE_FILENAME As String = "suivi-echeances.txt"   ' F4-07
+
+'=============================================================================
+' DesktopPath
+' Renvoie le chemin complet du Bureau (avec redirection OneDrive suivie).
+' Valeur mise en cache apres premier appel.
+'=============================================================================
+Public Function DesktopPath() As String
+    If Len(mDesktopPath) > 0 Then
+        DesktopPath = mDesktopPath
+        Exit Function
+    End If
+
+    Dim p As String
+    p = ResolveDesktopPath()
+
+    ' Normalisation : retirer un eventuel separateur final
+    If Right(p, 1) = "\" Then p = Left(p, Len(p) - 1)
+
+    mDesktopPath = p
+    DesktopPath = mDesktopPath
+End Function
+
+'=============================================================================
+' TimeTrackingPath
+' Chemin complet de "Suivi de temps.xlsm" : <outil>\Classeurs (v3.17 ;
+' ancien emplacement : racine du Bureau).
+' Surchargeable par la cle INI "TimeTrackingPath" (chemin absolu complet).
+'=============================================================================
+Public Function TimeTrackingPath() As String
+    Dim o As String
+    o = Cfg("TimeTrackingPath", "")
+    If Len(o) > 0 Then
+        TimeTrackingPath = o
+    Else
+        EnsureLoaded
+        TimeTrackingPath = WorkbooksDir() & "\" & g_TimeTrackingFilename
+    End If
+End Function
+
+'=============================================================================
+' MailTrackingPath
+' Chemin complet de "Suivi des mails.xlsm" : <outil>\Classeurs (v3.17 ;
+' ancien emplacement : racine du Bureau).
+' Surchargeable par la cle INI "MailTrackingPath".
+'=============================================================================
+Public Function MailTrackingPath() As String
+    Dim o As String
+    o = Cfg("MailTrackingPath", "")
+    If Len(o) > 0 Then
+        MailTrackingPath = o
+    Else
+        EnsureLoaded
+        MailTrackingPath = WorkbooksDir() & "\" & g_MailTrackingFilename
+    End If
+End Function
+
+'=============================================================================
+' CampaignWorkbookPath (v3.16)
+' Chemin complet du classeur des campagnes ("Suivi des Campagnes.xlsm" par defaut,
+' dans <outil>\Classeurs comme le suivi des mails ; v3.17).
+' Surchargeable par la cle INI "CampaignWorkbookPath" (chemin absolu complet).
+'=============================================================================
+Public Function CampaignWorkbookPath() As String
+    Dim o As String
+    o = Cfg("CampaignWorkbookPath", "")
+    If Len(o) > 0 Then
+        CampaignWorkbookPath = o
+    Else
+        EnsureLoaded
+        CampaignWorkbookPath = WorkbooksDir() & "\" & g_CampaignWorkbookFilename
+    End If
+End Function
+
+'=============================================================================
+' AppDataOutlookPath
+' %APPDATA%\Microsoft\Outlook (utilise par modQuickMove pour ses caches).
+'=============================================================================
+Public Function AppDataOutlookPath() As String
+    AppDataOutlookPath = Environ("APPDATA") & "\Microsoft\Outlook"
+End Function
+
+'=============================================================================
+' MacroVBADir
+' Dossier des SORTIES de l'outil : debug.log, exports, Sauvegardes\.
+' v3.17 : <outil>\Sorties (avant : <Bureau>\Macro VBA\Outlook). Ancien
+' emplacement detecte : le dossier lui-meme, comme avant. Nom conserve
+' (20 appelants).
+'=============================================================================
+Public Function MacroVBADir() As String
+    If IsLegacyLayout() Then
+        MacroVBADir = ToolkitDir()
+    Else
+        MacroVBADir = ToolkitDir() & "\" & WORK_SUBDIR
+    End If
+End Function
+
+'=============================================================================
+' VBADir
+' Dossier des sources VBA (.txt a coller dans le VBE).
+' v3.17 : <outil>\Code (ancien emplacement : <Bureau>\Macro VBA\Outlook\VBA).
+' Surchargeable par la cle INI "VBADir".
+'=============================================================================
+Public Function VBADir() As String
+    Dim o As String
+    o = Cfg("VBADir", "")
+    If Len(o) > 0 Then
+        VBADir = o
+    ElseIf IsLegacyLayout() Then
+        VBADir = MacroVBADir() & "\VBA"
+    Else
+        VBADir = ToolkitDir() & "\" & CODE_SUBDIR
+    End If
+End Function
+
+'=============================================================================
+' ConfigPath
+' Chemin complet du fichier config.ini : <outil>\config.ini (v3.17).
+'=============================================================================
+Public Function ConfigPath() As String
+    ConfigPath = ToolkitDir() & "\" & CONFIG_FILENAME
+End Function
+
+'=============================================================================
+' InvalidateDesktopCache
+' Reset du cache Bureau et (v3.17) du dossier de l'outil : utile si on
+' change de session OneDrive, ou pour un test.
+'=============================================================================
+Public Sub InvalidateDesktopCache()
+    mDesktopPath = ""
+    mToolkitDir = ""
+    mToolkitLegacy = False
+End Sub
+
+' =====================================================================
+' === DOSSIER DE L'OUTIL (v3.17) =====================================
+' =====================================================================
+
+'=============================================================================
+' ToolkitDir (v3.17)
+' Dossier de l'outil : config.ini a sa racine, Classeurs\, Sorties\,
+' Ressources\, Code\. Resolu une fois par session (cache), dans l'ordre :
+'   1. dossier memorise (registre) s'il contient config.ini ;
+'   2. dossier "ClassicOutlook-Toolkit" contenant config.ini, a la racine
+'      puis un niveau sous la racine de : OneDrive Entreprise, OneDrive
+'      perso, OneDrive, Bureau (ex. <OneDrive perso>\Atelier VBA\
+'      ClassicOutlook-Toolkit). Memorise des qu'il est trouve ;
+'   3. dossier memorise sans config.ini (choisi a la main via
+'      SetToolkitFolder, premiere installation) ;
+'   4. ancien emplacement <Bureau>\Macro VBA\Outlook s'il existe (avec ou
+'      sans config.ini) : utilise tel quel (tout a plat), jamais memorise ;
+'   5. a defaut : <Bureau>\ClassicOutlook-Toolkit (premiere installation,
+'      cf. modQuickStart).
+' Ne lit pas config.ini et ne journalise pas : appele par ConfigPath() et,
+' via MacroVBADir(), par le logger lui-meme.
+'=============================================================================
+Public Function ToolkitDir() As String
+    If Len(mToolkitDir) = 0 Then ResolveToolkitDir
+    ToolkitDir = mToolkitDir
+End Function
+
+'=============================================================================
+' IsLegacyLayout (v3.17)
+' True si l'outil tourne depuis l'ancien emplacement <Bureau>\Macro VBA\
+' Outlook (tout a plat, classeurs a la racine du Bureau).
+'=============================================================================
+Public Function IsLegacyLayout() As Boolean
+    If Len(mToolkitDir) = 0 Then ResolveToolkitDir
+    IsLegacyLayout = mToolkitLegacy
+End Function
+
+'=============================================================================
+' WorkbooksDir (v3.17)
+' Dossier des classeurs Excel : <outil>\Classeurs (ancien emplacement :
+' racine du Bureau). Les cles TimeTrackingPath / MailTrackingPath /
+' CampaignWorkbookPath de config.ini restent prioritaires.
+'=============================================================================
+Public Function WorkbooksDir() As String
+    If IsLegacyLayout() Then
+        WorkbooksDir = DesktopPath()
+    Else
+        WorkbooksDir = ToolkitDir() & "\" & WORKBOOKS_SUBDIR
+    End If
+End Function
+
+'=============================================================================
+' ToolkitDirRemembered (v3.17)
+' Dossier memorise dans le registre ("" si aucun). Diagnostic
+' (modMaintenance.MaintDiagnosePaths).
+'=============================================================================
+Public Function ToolkitDirRemembered() As String
+    On Error Resume Next
+    ToolkitDirRemembered = NormDir(GetSetting(REG_APP_TK, REG_SECTION_PATHS, REG_KEY_TOOLKITDIR, ""))
+End Function
+
+'=============================================================================
+' SetToolkitFolder (v3.17) - macro (Alt+F8, ou fenetre Execution du VBE)
+' Designe a la main le dossier de l'outil (celui qui contient config.ini),
+' si la recherche automatique ne le trouve pas ou pour en changer. Le
+' chemin est memorise (registre HKCU) puis la configuration est relue.
+' Champ vide = oubli du dossier memorise (retour a la recherche auto).
+'=============================================================================
+Public Sub SetToolkitFolder()
+    On Error GoTo ErrH
+    Dim ttl As String, ans As String, p As String
+    ttl = T("Dossier de l'outil", "Toolkit folder")
+    ans = InputBox(T("Dossier de l'outil, celui qui contient config.ini (chemin copi~e depuis l'Explorateur).", _
+                     "Toolkit folder, the one holding config.ini (path copied from Explorer).") & vbCrLf & vbCrLf & _
+                   T("Vide = recherche automatique.", "Empty = automatic search."), ttl, ToolkitDir())
+    If StrPtr(ans) = 0 Then Exit Sub                 ' Annuler
+    p = NormDir(Replace(ans, """", ""))
+    If Len(p) > 0 Then
+        If Not FolderOk(p) Then
+            MsgBox T("Dossier introuvable :", "Folder not found:") & vbCrLf & p, vbExclamation, ttl
+            Exit Sub
+        End If
+        If Not HasConfig(p) Then
+            If MsgBox(T("Ce dossier ne contient pas config.ini. Le retenir quand m~xme ?", _
+                        "This folder holds no config.ini. Keep it anyway?"), _
+                      vbQuestion + vbYesNo, ttl) <> vbYes Then Exit Sub
+        End If
+    End If
+    ' L'ancien emplacement n'est jamais memorise (il est reconnu tout seul) :
+    ' memorise, il masquerait le nouveau dossier a chaque demarrage.
+    Dim legacyPick As Boolean
+    legacyPick = IsLegacyPath(p)
+    If legacyPick Then
+        SaveSetting REG_APP_TK, REG_SECTION_PATHS, REG_KEY_TOOLKITDIR, ""
+    Else
+        SaveSetting REG_APP_TK, REG_SECTION_PATHS, REG_KEY_TOOLKITDIR, p
+    End If
+    InvalidateDesktopCache
+    If Len(p) > 0 Then
+        ' Choix explicite : pris tel quel pour cette session (meme sans
+        ' config.ini, que le guide de demarrage ou Maintenance > Ouvrir
+        ' config creera ici).
+        mToolkitDir = p
+        mToolkitLegacy = legacyPick
+    End If
+    ' Dossier Sorties cree tout de suite : le journal (modDebugLog) ne le
+    ' recree pas en cours de session.
+    On Error Resume Next
+    If FolderOk(ToolkitDir()) Then
+        If Not FolderOk(MacroVBADir()) Then MkDir MacroVBADir()
+    End If
+    On Error GoTo ErrH
+    ReloadConfig
+    modDebugLog.DInfo MOD_NAME, "SetToolkitFolder : " & ToolkitDir()
+    MsgBox T("Dossier de l'outil :", "Toolkit folder:") & vbCrLf & ToolkitDir() & vbCrLf & _
+           IIf(legacyPick, T("(ancien emplacement : utilis~e tel quel, non m~emoris~e)", _
+                             "(former location: used as is, not remembered)") & vbCrLf, "") & vbCrLf & _
+           T("Red~emarrer Outlook pour que tous les modules le prennent en compte.", _
+             "Restart Outlook so that every module picks it up."), vbInformation, ttl
+    Exit Sub
+ErrH:
+    MsgBox T("Erreur : ", "Error: ") & Err.Number & " - " & Err.Description, vbExclamation, _
+           T("Dossier de l'outil", "Toolkit folder")
+End Sub
+
+'=============================================================================
+' ResolveToolkitDir (interne, v3.17) - voir ToolkitDir.
+'=============================================================================
+Private Sub ResolveToolkitDir()
+    On Error Resume Next
+    Dim reg As String, p As String
+    mToolkitLegacy = False
+
+    ' 1. Dossier memorise, s'il contient config.ini. L'ancien emplacement
+    '    n'est jamais pris d'ici (il passerait devant le nouveau dossier).
+    reg = NormDir(GetSetting(REG_APP_TK, REG_SECTION_PATHS, REG_KEY_TOOLKITDIR, ""))
+    If IsLegacyPath(reg) Then reg = ""
+    If HasConfig(reg) Then
+        mToolkitDir = reg
+        Exit Sub
+    End If
+
+    ' 2. Recherche : OneDrive Entreprise / perso / Bureau, racine puis un niveau
+    p = FindToolkitDir()
+    If Len(p) > 0 Then
+        mToolkitDir = p
+        If StrComp(p, reg, vbTextCompare) <> 0 Then
+            SaveSetting REG_APP_TK, REG_SECTION_PATHS, REG_KEY_TOOLKITDIR, p
+        End If
+        Exit Sub
+    End If
+
+    ' 3. Dossier memorise sans config.ini (choisi a la main)
+    If FolderOk(reg) Then
+        mToolkitDir = reg
+        Exit Sub
+    End If
+
+    ' 4. Ancien emplacement : utilise tel quel, jamais memorise. Reconnu
+    '    meme sans config.ini (installation qui tourne sur les defauts :
+    '    debug.log y est cree depuis toujours).
+    p = DesktopPath() & "\" & LEGACY_SUBDIR
+    If FolderOk(p) Then
+        mToolkitDir = p
+        mToolkitLegacy = True
+        Exit Sub
+    End If
+
+    ' 5. Premiere installation
+    mToolkitDir = DesktopPath() & "\" & TOOLKIT_FOLDER
+    If Len(mToolkitDir) <= Len(TOOLKIT_FOLDER) + 1 Then
+        mToolkitDir = Environ$("USERPROFILE") & "\" & TOOLKIT_FOLDER
+    End If
+End Sub
+
+'=============================================================================
+' FindToolkitDir (interne, v3.17)
+' Premier dossier "ClassicOutlook-Toolkit" contenant config.ini, a la
+' racine de chaque base, puis un niveau sous la racine. "" si aucun.
+'=============================================================================
+Private Function FindToolkitDir() As String
+    On Error Resume Next
+    FindToolkitDir = ""
+    Dim bases(1 To 4) As String, i As Long, j As Long, p As String
+    bases(1) = NormDir(Environ$("OneDriveCommercial"))
+    bases(2) = NormDir(Environ$("OneDriveConsumer"))
+    bases(3) = NormDir(Environ$("OneDrive"))
+    bases(4) = NormDir(DesktopPath())
+    ' Doublons neutralises (OneDrive = l'un des deux autres en general)
+    For i = 2 To 4
+        For j = 1 To i - 1
+            If StrComp(bases(i), bases(j), vbTextCompare) = 0 Then bases(i) = ""
+        Next j
+    Next i
+    ' Racine de chaque base d'abord
+    For i = 1 To 4
+        If Len(bases(i)) > 0 Then
+            If HasConfig(bases(i) & "\" & TOOLKIT_FOLDER) Then
+                FindToolkitDir = bases(i) & "\" & TOOLKIT_FOLDER
+                Exit Function
+            End If
+        End If
+    Next i
+    ' Puis un niveau sous la racine
+    For i = 1 To 4
+        If Len(bases(i)) > 0 Then
+            p = ScanOneLevel(bases(i))
+            If Len(p) > 0 Then
+                FindToolkitDir = p
+                Exit Function
+            End If
+        End If
+    Next i
+End Function
+
+' Sous-dossiers directs de base : premier <base>\<x>\ClassicOutlook-Toolkit
+' contenant config.ini. Erreur d'acces : recherche abandonnee pour cette base.
+Private Function ScanOneLevel(ByVal base As String) As String
+    On Error GoTo Fin
+    ScanOneLevel = ""
+    Dim fso As Object, sf As Object, p As String
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FolderExists(base) Then Exit Function
+    For Each sf In fso.GetFolder(base).SubFolders
+        p = base & "\" & CStr(sf.Name) & "\" & TOOLKIT_FOLDER
+        If HasConfig(p) Then
+            ScanOneLevel = p
+            Exit Function
+        End If
+    Next sf
+Fin:
+End Function
+
+' True si le dossier p contient config.ini. FSO plutot que Dir$ : l'etat de
+' Dir$ est partage avec l'appelant (boucle Dir$ en cours).
+Private Function HasConfig(ByVal p As String) As Boolean
+    On Error Resume Next
+    Dim ok As Boolean
+    ok = False
+    If Len(p) > 0 Then ok = CreateObject("Scripting.FileSystemObject").FileExists(p & "\" & CONFIG_FILENAME)
+    HasConfig = ok
+End Function
+
+' True si le dossier p existe (erreur = non).
+Private Function FolderOk(ByVal p As String) As Boolean
+    On Error Resume Next
+    Dim ok As Boolean
+    ok = False
+    If Len(p) > 0 Then ok = CreateObject("Scripting.FileSystemObject").FolderExists(p)
+    FolderOk = ok
+End Function
+
+' True si p est l'ancien emplacement <Bureau>\Macro VBA\Outlook (choisi a
+' la main ou memorise) : disposition a plat, comme avant v3.17.
+Private Function IsLegacyPath(ByVal p As String) As Boolean
+    IsLegacyPath = False
+    If Len(p) = 0 Then Exit Function
+    IsLegacyPath = (StrComp(NormDir(p), DesktopPath() & "\" & LEGACY_SUBDIR, vbTextCompare) = 0)
+End Function
+
+' Chemin de dossier normalise : espaces et separateur final retires.
+Private Function NormDir(ByVal p As String) As String
+    p = Trim$(p)
+    Do While Len(p) > 3 And Right$(p, 1) = "\"
+        p = Left$(p, Len(p) - 1)
+    Loop
+    NormDir = p
+End Function
+
+' =====================================================================
+' === CONFIG EXTERNE (config.ini) ====================================
+' =====================================================================
+
+'=============================================================================
+' Cfg
+' Renvoie la valeur string d'une cle de config.ini.
+' Charge le fichier au premier appel (lazy). defaultVal si cle absente.
+' v3.17 : jetons %TOOLKIT% / %VARIABLE% remplaces (ExpandTokens).
+'=============================================================================
+Public Function Cfg(ByVal key As String, ByVal defaultVal As String) As String
+    On Error Resume Next
+    EnsureConfigLoaded
+    If mCfg Is Nothing Then
+        Cfg = defaultVal
+        Exit Function
+    End If
+    If mCfg.Exists(LCase$(key)) Then
+        Cfg = ExpandTokens(CStr(mCfg(LCase$(key))))   ' v3.17 : %TOOLKIT%, %VARIABLE%
+    Else
+        Cfg = defaultVal
+    End If
+End Function
+
+'=============================================================================
+' ExpandTokens (interne, v3.17)
+' Jetons dans une valeur de config.ini : %TOOLKIT% = dossier de l'outil,
+' %NOM% = variable d'environnement Windows (ex. %OneDriveConsumer%,
+' %USERPROFILE%). Jeton inconnu ou vide : laisse tel quel. Valeur sans "%" :
+' renvoyee sans traitement.
+'=============================================================================
+Private Function ExpandTokens(ByVal s As String) As String
+    ExpandTokens = s
+    If InStr(1, s, "%") = 0 Then Exit Function
+    Dim res As String, pos As Long, p1 As Long, p2 As Long, v As String
+    pos = 1
+    Do
+        p1 = InStr(pos, s, "%")
+        If p1 = 0 Then Exit Do
+        p2 = InStr(p1 + 1, s, "%")
+        If p2 = 0 Then Exit Do
+        v = TokenValue(Mid$(s, p1 + 1, p2 - p1 - 1))
+        If Len(v) > 0 Then
+            res = res & Mid$(s, pos, p1 - pos) & v
+            pos = p2 + 1
+        Else
+            res = res & Mid$(s, pos, p1 - pos + 1)
+            pos = p1 + 1
+        End If
+    Loop
+    ExpandTokens = res & Mid$(s, pos)
+End Function
+
+' Valeur d'un jeton (nom sans les %). "" si nom invalide ou inconnu.
+Private Function TokenValue(ByVal nm As String) As String
+    On Error Resume Next
+    TokenValue = ""
+    If Len(nm) = 0 Or Len(nm) > 40 Then Exit Function
+    If nm Like "*[!A-Za-z0-9_]*" Then Exit Function
+    If UCase$(nm) = "TOOLKIT" Then
+        TokenValue = ToolkitDir()
+    Else
+        TokenValue = Environ$(nm)
+    End If
+End Function
+
+'=============================================================================
+' CfgL
+' Valeur Long d'une cle. defaultVal si absente ou non numerique.
+' v3.18 (F2-08) : une valeur hors des limites d'un Long (ex. un zero de
+' trop) ou non numerique prend defaultVal et est signalee UNE fois au
+' journal, au lieu de lever l'erreur 6 qui arretait LoadConfig et laissait
+' a zero tous les reglages lus apres elle.
+'=============================================================================
+Public Function CfgL(ByVal key As String, ByVal defaultVal As Long) As Long
+    Dim s As String
+    s = Cfg(key, "")
+    CfgL = defaultVal
+    If Len(s) = 0 Then Exit Function
+    If Not IsNumeric(s) Then
+        WarnBadValue key, s, CStr(defaultVal)
+        Exit Function
+    End If
+    On Error GoTo Bad
+    CfgL = CLng(s)
+    Exit Function
+Bad:
+    CfgL = defaultVal
+    WarnBadValue key, s, CStr(defaultVal)
+End Function
+
+'=============================================================================
+' CfgB
+' Valeur Boolean d'une cle. 1 / true / vrai / oui / yes = True.
+' v3.18 (F2-08) : valeur non reconnue -> defaut, signalee une fois.
+'=============================================================================
+Public Function CfgB(ByVal key As String, ByVal defaultVal As Boolean) As Boolean
+    Dim s As String
+    s = LCase$(Trim$(Cfg(key, "")))
+    If Len(s) = 0 Then
+        CfgB = defaultVal
+        Exit Function
+    End If
+    Select Case s
+        Case "1", "true", "vrai", "oui", "yes", "y", "o"
+            CfgB = True
+        Case "0", "false", "faux", "non", "no", "n"
+            CfgB = False
+        Case Else
+            CfgB = defaultVal
+            WarnBadValue key, s, IIf(defaultVal, "1", "0")
+    End Select
+End Function
+
+'=============================================================================
+' WarnBadValue (interne, v3.18 - F2-08)
+' Signale au journal (ERREUR, une seule fois par cle et par chargement de
+' config.ini) une valeur illisible et la valeur par defaut retenue a la
+' place. Le nom de la cle est ecrit tel quel : c'est lui qu'il faut
+' chercher dans config.ini.
+'=============================================================================
+Private Sub WarnBadValue(ByVal key As String, ByVal rawValue As String, ByVal usedValue As String)
+    On Error Resume Next
+    If mBadKeys Is Nothing Then
+        Set mBadKeys = CreateObject("Scripting.Dictionary")
+        mBadKeys.CompareMode = 1
+    End If
+    If mBadKeys.Exists(key) Then Exit Sub
+    mBadKeys(key) = True
+    modDebugLog.DError MOD_NAME, "config.ini : cle " & key & " = '" & Left$(rawValue, 40) & _
+        "' illisible ou hors limites, valeur par defaut utilisee (" & usedValue & ")"
+End Sub
+
+'=============================================================================
+' ReloadConfig
+' Force le rechargement complet : relit config.ini depuis le disque PUIS
+' re-peuple les variables globales g_*. C'est ce qu'appelle le bouton
+' "Recharger config" du menu Maintenance.
+'=============================================================================
+Public Sub ReloadConfig()
+    mCfgLoaded = False
+    mCfgTried = False
+    Set mCfg = Nothing
+    Set mBadKeys = Nothing
+    EnsureConfigLoaded
+    mGlobalsLoaded = False
+    LoadConfig
+
+    ' v3.19 : la ligne Moteur ne change rien en cours de session.
+    If mEngine <> ENGINE_UNKNOWN Then
+        If (EngineWanted() = "COM") <> (mEngine = ENGINE_COM) Then
+            MsgBox T("Le moteur a chang~e dans config.ini (Moteur=", "The engine changed in config.ini (Moteur=") & _
+                   EngineWanted() & T(") : pris en compte au prochain d~emarrage d'Outlook.", _
+                                      "): applied at the next Outlook start."), _
+                   vbInformation, "ClassicOutlook-Toolkit"
+        End If
+    End If
+End Sub
+
+'=============================================================================
+' EngineIsVba (v3.19) - le VBA doit-il travailler dans cette session ?
+' False = config.ini demande le complement C# (Moteur=COM) : tout ce qui se
+' declenche seul s'arrete la (evenements d'Outlook, minuteries, reparation des
+' liaisons). Lu a chaque evenement : une simple comparaison une fois resolu.
+'=============================================================================
+Public Function EngineIsVba() As Boolean
+    If mEngine = ENGINE_UNKNOWN Then ResolveEngine
+    EngineIsVba = (mEngine <> ENGINE_COM)
+End Function
+
+' Choix de la session. Ordre : 1. ce que cette session d'Outlook a deja decide
+' (un Ctrl+S dans l'editeur VBA remet mEngine a zero) ; 2. config.ini ;
+' 3. complement deja actif dans ce meme Outlook. Dans le doute : le VBA.
+Private Sub ResolveEngine()
+    On Error Resume Next
+    Dim pid As String, mark As String, why As String
+    pid = CStr(GetCurrentProcessId())
+    mark = ""
+    mark = GetSetting(REG_APP_ENGINE, REG_SECTION_ENGINE, REG_KEY_VBA, "")
+
+    If mark = pid & "|" & MARK_AWAKE Then
+        mEngine = ENGINE_VBA
+        Exit Sub
+    ElseIf mark = pid & "|" & MARK_ASLEEP Then
+        mEngine = ENGINE_COM
+        Exit Sub
+    End If
+
+    ' Valeur posee avant toute lecture : le journal, appele pendant la lecture
+    ' de config.ini, ne doit pas revenir ici.
+    mEngine = ENGINE_VBA
+    If EngineWanted() = "COM" Then
+        mEngine = ENGINE_COM
+        why = "Moteur=COM dans config.ini"
+    ElseIf GetSetting(REG_APP_ENGINE, REG_SECTION_ENGINE, REG_KEY_COM, "") = pid Then
+        mEngine = ENGINE_COM
+        why = "complement deja actif dans cette session"
+    End If
+
+    If mEngine = ENGINE_COM Then
+        SaveSetting REG_APP_ENGINE, REG_SECTION_ENGINE, REG_KEY_VBA, pid & "|" & MARK_ASLEEP
+        modDebugLog.DInfo MOD_NAME, "Moteur : complement C#, VBA en sommeil (" & why & ")"
+    Else
+        SaveSetting REG_APP_ENGINE, REG_SECTION_ENGINE, REG_KEY_VBA, pid & "|" & MARK_AWAKE
+        modDebugLog.DInfo MOD_NAME, "Moteur : VBA"
+    End If
+    Err.Clear
+End Sub
+
+' Ligne Moteur de config.ini : "COM" ou "VBA". Seul le premier mot compte ;
+' ligne absente ou autre valeur = VBA (autre valeur signalee au journal).
+Private Function EngineWanted() As String
+    Dim s As String, p As Long
+    s = UCase$(Trim$(Replace(Replace(Cfg("Moteur", "VBA"), vbTab, " "), ";", " ")))
+    p = InStr(1, s, " ")
+    If p > 0 Then s = Left$(s, p - 1)
+    If s <> "COM" And s <> "VBA" Then
+        If Len(s) > 0 Then WarnBadValue "Moteur", s, "VBA"
+        s = "VBA"
+    End If
+    EngineWanted = s
+End Function
+
+'=============================================================================
+' EngineAsleepNotice (v3.19) - une commande du VBA a ete cliquee alors qu'il
+' dort. onceOnly : une seule fois par session (minuteries refusees).
+'=============================================================================
+Public Sub EngineAsleepNotice(Optional ByVal onceOnly As Boolean = False)
+    On Error Resume Next
+    If onceOnly And mAsleepTold Then Exit Sub
+    mAsleepTold = True
+    MsgBox T("Le VBA est en sommeil : c'est le compl~ement qui travaille (Moteur=COM dans config.ini).", _
+             "The VBA is asleep: the add-in does the work (Moteur=COM in config.ini).") & vbCrLf & vbCrLf & _
+           T("Ce bouton vient du ruban VBA : utiliser le m~xme bouton du compl~ement.", _
+             "This button comes from the VBA ribbon: use the same button of the add-in.") & vbCrLf & _
+           T("Pour revenir au VBA : Moteur=VBA dans config.ini, puis red~emarrer Outlook.", _
+             "To go back to the VBA: Moteur=VBA in config.ini, then restart Outlook."), _
+           vbInformation, "ClassicOutlook-Toolkit"
+End Sub
+
+' Fermeture d'Outlook : la marque du VBA n'a plus de sens.
+Public Sub EngineRelease()
+    On Error Resume Next
+    SaveSetting REG_APP_ENGINE, REG_SECTION_ENGINE, REG_KEY_VBA, ""
+End Sub
+
+'=============================================================================
+' LoadConfig
+' Peuple les variables globales g_* a partir de config.ini.
+' A APPELER UNE FOIS au demarrage (Application_Startup), avant tout module
+' qui lit la config. Toutes les valeurs PAR DEFAUT sont regroupees ici :
+' c'est le seul endroit a maintenir. Une cle absente de config.ini ->
+' valeur par defaut. Aucun plantage si le fichier manque.
+'=============================================================================
+Public Sub LoadConfig()
+    On Error GoTo ErrH
+    EnsureConfigLoaded   ' s'assure que le dictionnaire est lu
+
+    ' --- Referentiels Excel ---
+    g_TimeTrackingFilename = Cfg("TimeTrackingFilename", "Suivi de temps.xlsm")
+    g_TimeTrackingSheet = Cfg("TimeTrackingSheet", "Temps par mois")
+    g_MailTrackingFilename = Cfg("MailTrackingFilename", "Suivi des mails.xlsm")
+    g_MailTrackingSheet = Cfg("MailTrackingSheet", "Suivi")
+    g_CampaignWorkbookFilename = Cfg("CampaignWorkbookFilename", "Suivi des Campagnes.xlsm")
+
+    ' --- Archivage automatique ---
+    g_AutoArchiveFolders = Cfg("AutoArchiveFolders", "")
+    g_AutoArchiveMonths = CfgL("AutoArchiveMonths", 1)
+    g_ArchiveSubfolderName = Cfg("ArchiveSubfolderName", "_Archives")
+
+    ' --- Coloration reunions ---
+    g_InternalDomains = Cfg("InternalDomains", "domaine1.fr|domaine2.fr")
+    g_ExternalMeetingCategory = Cfg("ExternalMeetingCategory", "Reunion externe")
+    g_InternalMeetingCategory = Cfg("InternalMeetingCategory", "Reunion interne")
+    g_SpecialContractCode = Cfg("SpecialContractCode", "")
+    g_SpecialContractCategory = Cfg("SpecialContractCategory", "")
+
+    ' --- Durees et decalages ---
+    g_DefaultAppointmentDuration = CfgL("DefaultAppointmentDuration", 15)
+    g_MeetingDuration = CfgL("MeetingDuration", 15)
+    g_ShiftMinutes = CfgL("ShiftMinutes", 15)
+    ' v3.18 (F6-04) : duree qu'Outlook propose a une fiche neuve (double-clic
+    ' sur une case, Nouveau rendez-vous). Seule cette duree-la est remplacee
+    ' par DefaultAppointmentDuration ; une plage choisie a la souris est gardee.
+    g_OutlookDefaultSlot = CfgL("OutlookDefaultSlot", 30)
+
+    ' --- Suivi mails / suspicion ---
+    g_ReplyDelayDays = CfgL("ReplyDelayDays", 7)
+    g_SuspicionThreshold = CfgL("SuspicionThreshold", 3)
+    g_KeywordsCap = CfgL("KeywordsCap", 3)
+
+    ' --- Tag projet ---
+    g_TagPageSize = CfgL("TagPageSize", 12)
+
+    ' --- UserProperties (warning : changer casse les RDV deja tagges) ---
+    g_UpTag = Cfg("UpTag", "ProjectTag")
+    g_UpShift = Cfg("UpShift", "AntiChevDecale")
+
+    ' --- Backup ---
+    g_BackupRetentionMonths = CfgL("BackupRetentionMonths", 12)
+
+    ' --- Emaileur (envoi cadence) ---
+    g_CampaignStepSec = CfgL("CampaignStepSec", 20)
+    g_CampaignBatchSize = CfgL("CampaignBatchSize", 50)
+    g_CampaignPauseSec = CfgL("CampaignPauseSec", 180)
+    g_CampaignCap = CfgL("CampaignCap", 200)
+    g_CampaignDefaultAccount = Cfg("CampaignDefaultAccount", "")
+
+    ' --- Signature : delimiteur de signature ---
+    g_SignatureBookmark = Cfg("SignatureBookmark", "_MailAutoSig")
+    g_SignatureTextMarker = Cfg("SignatureTextMarker", "")
+
+    ' --- Banniere confidentialite ---
+    g_ConfidTextColorPersonal = Cfg("ConfidTextColorPersonal", "#1F4E79")
+    g_ConfidBandColorPersonal = Cfg("ConfidBandColorPersonal", "#2E75B6")
+    g_ConfidTextColorPrivate = Cfg("ConfidTextColorPrivate", "#9C6500")
+    g_ConfidBandColorPrivate = Cfg("ConfidBandColorPrivate", "#BF8F00")
+    g_ConfidTextColorConf = Cfg("ConfidTextColorConf", "#C00000")
+    g_ConfidBandColorConf = Cfg("ConfidBandColorConf", "#C65911")
+    g_ConfidTextColorUrgent = Cfg("ConfidTextColorUrgent", "#B00020")
+    g_ConfidBandColorUrgent = Cfg("ConfidBandColorUrgent", "#D13438")
+
+    ' --- Notification toast (modNotify) ---
+    ' Couleurs d'accentuation par defaut (exemple). A personnaliser via
+    ' config.ini : bordure 'range' = classement reussi, 'reste' = en place.
+    g_ToastEnabled = CfgB("ToastEnabled", True)
+    g_ToastKeptInSent = CfgB("ToastKeptInSent", False)
+    g_ToastDurationMs = CfgL("ToastDurationMs", 3000)
+    g_ToastColorFiled = Cfg("ToastColorFiled", "#2E7D32")
+    g_ToastColorKept = Cfg("ToastColorKept", "#1565C0")
+    g_ToastColorText = Cfg("ToastColorText", "#1565C0")
+    g_ToastColorSuccess = Cfg("ToastColorSuccess", "#2E7D32")
+    g_ToastColorInfo = Cfg("ToastColorInfo", "#1565C0")
+    g_ToastColorWarn = Cfg("ToastColorWarn", "#EF6C00")
+    g_ToastColorError = Cfg("ToastColorError", "#C62828")
+    ' v3.18 (F10-12) : pas de toast de confirmation apres un classement
+    ' MANUEL (le mail quitte deja la liste sous les yeux de l'utilisateur).
+    g_ToastOnManualFiling = CfgB("ToastOnManualFiling", False)
+
+    ' --- Vue calendrier des anniversaires (v3.18, F10-02 choix A) ---
+    ' Mise au premier plan du calendrier : coupee par defaut (elle precede
+    ' les trois arrets brutaux d'Outlook releves dans le journal).
+    g_BirthdayCalendarFocusFirst = CfgB("BirthdayCalendarFocusFirst", False)
+
+    ' --- Alertes nouveau mail par boite (modInboxAlert) ---
+    g_InboxAlertEnabled = CfgB("InboxAlertEnabled", False)
+    g_InboxAlertUnreadOnly = CfgB("InboxAlertUnreadOnly", True)
+    g_InboxAlertSkipIfForeground = CfgB("InboxAlertSkipIfForeground", False)
+    g_InboxAlertGroupMs = CfgL("InboxAlertGroupMs", 1500)
+    g_InboxAlertDurationMs = CfgL("InboxAlertDurationMs", 5000)
+    g_InboxAlertDefaultColor = Cfg("InboxAlertDefaultColor", "#1565C0")
+    g_InboxAlertDefaultSound = Cfg("InboxAlertDefaultSound", "")
+
+    ' --- Categories fonctionnelles (pack v3) ---
+    g_PersonalCategory = Cfg("PersonalCategory", "Personnel")
+    g_PersonalCategoryAlt = Cfg("PersonalCategoryAlt", "Perso")
+    g_InternalTaskCategory = Cfg("InternalTaskCategory", "Interne")
+    g_CommercialCategory = Cfg("CommercialCategory", "Commercial")
+
+    ' --- Libelles metier du referentiel (pack v3) ---
+    g_ContractLabelOpportunity = Cfg("ContractLabelOpportunity", "Opportunite CRM")
+    g_ContractLabelDefault = Cfg("ContractLabelDefault", "Operations commerciales et support")
+
+    ' --- Mots-cles d'attente de reponse (pack v3) ---
+    g_SuspicionKeywords = Cfg("SuspicionKeywords", "")
+
+    ' --- OneNote ---
+    g_OneNoteNotebook1 = Cfg("OneNoteNotebook1", "Bloc-notes 1")
+    g_OneNoteNotebook2 = Cfg("OneNoteNotebook2", "Bloc-notes 2")
+    g_OneNoteNotebook3 = Cfg("OneNoteNotebook3", "Bloc-notes 3")
+
+    ' --- API Anthropic ---
+    g_AnthropicApiKey = Cfg("AnthropicApiKey", "")
+
+    ' --- Langue de l'interface (UI : FR par defaut, ou EN) ---
+    g_Language = UCase$(Trim$(Cfg("Language", "FR")))
+    If g_Language <> "EN" Then g_Language = "FR"
+
+    ' --- Logging (defaut INFO pour conserver le comportement historique) ---
+    g_DefaultLogLevel = ConfiguredLogLevel()
+
+    ' --- Codes metier : briques de construction ---
+    g_ProjectPrefix = Cfg("ProjectPrefix", "DOSS")
+    g_ProjectCodeLength = CfgL("ProjectCodeLength", 4)
+    g_ContractYearPrefix = Cfg("ContractYearPrefix", "202")
+    g_ContractNumberLength = CfgL("ContractNumberLength", 5)
+    g_OpportunityTypes = Cfg("OpportunityTypes", "OP")
+    g_OpportunityNumberLength = CfgL("OpportunityNumberLength", 4)
+    g_CrossPrefix = Cfg("CrossPrefix", "TR")
+    g_CrossCodeLength = CfgL("CrossCodeLength", 1)
+    g_YearExclusionMin = CfgL("YearExclusionMin", 2023)
+    g_YearExclusionMax = CfgL("YearExclusionMax", 2032)
+
+    ' --- Codes metier : assemblage des patterns regex a partir des briques ---
+    ' Reproduit a l'identique les patterns historiques avec les valeurs par
+    ' defaut. Le prefixe est echappe (caracteres speciaux regex) par securite.
+    ' Separateurs volontairement tolerants (espace/tiret apres prefixe,
+    ' underscore/tiret dans le contrat) : conserve la souplesse d'origine.
+    g_ProjectCodePattern = EscapeRegex(g_ProjectPrefix) & "[\s\-]?(\d{" & _
+                  g_ProjectCodeLength & "})\b"
+    g_FourDigitPattern = "(?:^|\D)(\d{" & g_ProjectCodeLength & "})(?:\D|$)"
+    g_ContractPattern = "(" & EscapeRegex(g_ContractYearPrefix) & _
+                       "\d[_\-]\d{" & g_ContractNumberLength & "})"
+    g_DigitsPattern = "\d{" & g_ProjectCodeLength & "}"
+
+    mGlobalsLoaded = True
+
+    ' Applique le niveau de log issu de la config.
+    On Error Resume Next
+    modDebugLog.SetGlobalLevel g_DefaultLogLevel
+    On Error GoTo ErrH
+
+    modDebugLog.DInfo MOD_NAME, "LoadConfig OK (defauts + overrides config.ini)"
+    Exit Sub
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "LoadConfig err " & Err.Number & " - " & Err.Description
+    mGlobalsLoaded = True   ' on garde les valeurs deja posees, pas de replay en boucle
+End Sub
+
+'=============================================================================
+' EnsureLoaded (PUBLIC depuis v3.12)
+' Filet de securite : si un module lit une globale avant que
+' Application_Startup ait appele LoadConfig, on charge a la demande.
+' Public : les modules qui lisent encore des g_* en direct le posent en
+' tete de leurs points d'entree (ex. modNotify.Notify, modDefer.Dispatch).
+'=============================================================================
+Public Sub EnsureLoaded()
+    If Not mGlobalsLoaded Then LoadConfig
+End Sub
+
+'=============================================================================
+' GETTERS PATTERNS (EnsureLoaded-safe)
+' Les patterns g_Pattern* sont des VARIABLES publiques : les lire directement
+' ne declenche PAS EnsureLoaded. Si un module (modQuickMove) les lit avant que
+' LoadConfig ait tourne (boot incomplet, ou Ctrl+S dans le VBE qui remet a zero
+' le module-level), g_ProjectCodePattern vaut "" -> une regex vide matche partout avec
+' SubMatches.count=0 -> aucune detection (ni sujet ni corps). Ces getters
+' forcent le chargement avant de renvoyer le pattern. A utiliser a la place de
+' l'acces direct aux variables g_Pattern*.
+'=============================================================================
+Public Function ProjectCodePattern() As String
+    EnsureLoaded
+    ProjectCodePattern = g_ProjectCodePattern
+End Function
+
+Public Function FourDigitPattern() As String
+    EnsureLoaded
+    FourDigitPattern = g_FourDigitPattern
+End Function
+
+Public Function ContractPattern() As String
+    EnsureLoaded
+    ContractPattern = g_ContractPattern
+End Function
+
+Public Function DigitsPattern() As String
+    EnsureLoaded
+    DigitsPattern = g_DigitsPattern
+End Function
+
+Public Function YearExclusionMin() As Long
+    EnsureLoaded
+    YearExclusionMin = g_YearExclusionMin
+End Function
+
+Public Function YearExclusionMax() As Long
+    EnsureLoaded
+    YearExclusionMax = g_YearExclusionMax
+End Function
+
+' v3.10 : getters anti-chevauchement (cf. en-tete). Memes garanties que les
+' getters patterns ci-dessus : EnsureLoaded force le rechargement si un
+' Ctrl+S VBE a remis les globales module-level a zero.
+Public Function MeetingDuration() As Long
+    EnsureLoaded
+    MeetingDuration = g_MeetingDuration
+End Function
+
+Public Function ShiftMinutes() As Long
+    EnsureLoaded
+    ShiftMinutes = g_ShiftMinutes
+End Function
+
+Public Function UpShiftName() As String
+    EnsureLoaded
+    UpShiftName = g_UpShift
+End Function
+
+' v3.11 : duree par defaut des nouveaux RDV (modNewMeetingDefault).
+Public Function DefaultAppointmentDuration() As Long
+    EnsureLoaded
+    DefaultAppointmentDuration = g_DefaultAppointmentDuration
+End Function
+
+' v3.12 : cadence d'envoi des campagnes (modMailCampaign). La lecture
+' directe des g_Campaign* renvoyait 0 apres un Ctrl+S VBE, donc repli
+' code 5 s plus rapide que le defaut config 20 s : cadence x4 silencieuse.
+Public Function CampaignStepSec() As Long
+    EnsureLoaded
+    CampaignStepSec = g_CampaignStepSec
+End Function
+
+Public Function CampaignBatchSize() As Long
+    EnsureLoaded
+    CampaignBatchSize = g_CampaignBatchSize
+End Function
+
+Public Function CampaignPauseSec() As Long
+    EnsureLoaded
+    CampaignPauseSec = g_CampaignPauseSec
+End Function
+
+Public Function CampaignCap() As Long
+    EnsureLoaded
+    CampaignCap = g_CampaignCap
+End Function
+
+' v3.16 : classeur des campagnes et compte d'envoi par defaut.
+Public Function CampaignWorkbookFilename() As String
+    EnsureLoaded
+    CampaignWorkbookFilename = g_CampaignWorkbookFilename
+    If Len(CampaignWorkbookFilename) = 0 Then CampaignWorkbookFilename = "Suivi des Campagnes.xlsm"
+End Function
+
+Public Function CampaignDefaultAccount() As String
+    EnsureLoaded
+    CampaignDefaultAccount = g_CampaignDefaultAccount
+End Function
+
+' v3.14 : les 3 getters manquants du lot v3.13 (appeles par modProjectTag).
+Public Function ProjectPrefix() As String
+    EnsureLoaded
+    ProjectPrefix = g_ProjectPrefix
+End Function
+
+Public Function CrossPrefix() As String
+    EnsureLoaded
+    CrossPrefix = g_CrossPrefix
+End Function
+
+Public Function ContractNumberLength() As Long
+    EnsureLoaded
+    ContractNumberLength = g_ContractNumberLength
+End Function
+
+' v3.13 : fin de la migration getters - un getter EnsureLoaded-safe par
+' globale encore lue en direct par les modules (archives, bandeaux de
+' confidentialite, toasts, tag projet, tracker de reponses, suspicion,
+' retention backup, signature LLM, domaines internes, categories reunion).
+
+Public Function TimeTrackingSheet() As String
+    EnsureLoaded
+    TimeTrackingSheet = g_TimeTrackingSheet
+End Function
+
+Public Function MailTrackingFilename() As String
+    EnsureLoaded
+    MailTrackingFilename = g_MailTrackingFilename
+End Function
+
+Public Function MailTrackingSheet() As String
+    EnsureLoaded
+    MailTrackingSheet = g_MailTrackingSheet
+End Function
+
+Public Function AutoArchiveFolders() As String
+    EnsureLoaded
+    AutoArchiveFolders = g_AutoArchiveFolders
+End Function
+
+Public Function AutoArchiveMonths() As Long
+    EnsureLoaded
+    AutoArchiveMonths = g_AutoArchiveMonths
+End Function
+
+Public Function ArchiveSubfolderName() As String
+    EnsureLoaded
+    ArchiveSubfolderName = g_ArchiveSubfolderName
+End Function
+
+Public Function InternalDomains() As String
+    EnsureLoaded
+    InternalDomains = g_InternalDomains
+End Function
+
+Public Function ExternalMeetingCategory() As String
+    EnsureLoaded
+    ExternalMeetingCategory = g_ExternalMeetingCategory
+End Function
+
+Public Function InternalMeetingCategory() As String
+    EnsureLoaded
+    InternalMeetingCategory = g_InternalMeetingCategory
+End Function
+
+Public Function SpecialContractCode() As String
+    EnsureLoaded
+    SpecialContractCode = g_SpecialContractCode
+End Function
+
+Public Function SpecialContractCategory() As String
+    EnsureLoaded
+    SpecialContractCategory = g_SpecialContractCategory
+End Function
+
+Public Function ReplyDelayDays() As Long
+    EnsureLoaded
+    ReplyDelayDays = g_ReplyDelayDays
+End Function
+
+Public Function SuspicionThreshold() As Long
+    EnsureLoaded
+    SuspicionThreshold = g_SuspicionThreshold
+End Function
+
+Public Function KeywordsCap() As Long
+    EnsureLoaded
+    KeywordsCap = g_KeywordsCap
+End Function
+
+Public Function TagPageSize() As Long
+    EnsureLoaded
+    TagPageSize = g_TagPageSize
+End Function
+
+Public Function UpTag() As String
+    EnsureLoaded
+    UpTag = g_UpTag
+End Function
+
+Public Function BackupRetentionMonths() As Long
+    EnsureLoaded
+    BackupRetentionMonths = g_BackupRetentionMonths
+End Function
+
+Public Function SignatureTextMarker() As String
+    EnsureLoaded
+    SignatureTextMarker = g_SignatureTextMarker
+End Function
+
+Public Function ConfidTextColorPersonal() As String
+    EnsureLoaded
+    ConfidTextColorPersonal = g_ConfidTextColorPersonal
+End Function
+
+Public Function ConfidBandColorPersonal() As String
+    EnsureLoaded
+    ConfidBandColorPersonal = g_ConfidBandColorPersonal
+End Function
+
+Public Function ConfidTextColorPrivate() As String
+    EnsureLoaded
+    ConfidTextColorPrivate = g_ConfidTextColorPrivate
+End Function
+
+Public Function ConfidBandColorPrivate() As String
+    EnsureLoaded
+    ConfidBandColorPrivate = g_ConfidBandColorPrivate
+End Function
+
+Public Function ConfidTextColorConf() As String
+    EnsureLoaded
+    ConfidTextColorConf = g_ConfidTextColorConf
+End Function
+
+Public Function ConfidBandColorConf() As String
+    EnsureLoaded
+    ConfidBandColorConf = g_ConfidBandColorConf
+End Function
+
+Public Function ConfidTextColorUrgent() As String
+    EnsureLoaded
+    ConfidTextColorUrgent = g_ConfidTextColorUrgent
+End Function
+
+Public Function ConfidBandColorUrgent() As String
+    EnsureLoaded
+    ConfidBandColorUrgent = g_ConfidBandColorUrgent
+End Function
+
+Public Function ToastEnabled() As Boolean
+    EnsureLoaded
+    ToastEnabled = g_ToastEnabled
+End Function
+
+Public Function ToastKeptInSent() As Boolean
+    EnsureLoaded
+    ToastKeptInSent = g_ToastKeptInSent
+End Function
+
+Public Function ToastDurationMs() As Long
+    EnsureLoaded
+    ToastDurationMs = g_ToastDurationMs
+End Function
+
+Public Function ToastColorSuccess() As String
+    EnsureLoaded
+    ToastColorSuccess = g_ToastColorSuccess
+End Function
+
+Public Function ToastColorInfo() As String
+    EnsureLoaded
+    ToastColorInfo = g_ToastColorInfo
+End Function
+
+Public Function ToastColorWarn() As String
+    EnsureLoaded
+    ToastColorWarn = g_ToastColorWarn
+End Function
+
+Public Function ToastColorError() As String
+    EnsureLoaded
+    ToastColorError = g_ToastColorError
+End Function
+
+Public Function ToastColorFiled() As String
+    EnsureLoaded
+    ToastColorFiled = g_ToastColorFiled
+End Function
+
+Public Function ToastColorKept() As String
+    EnsureLoaded
+    ToastColorKept = g_ToastColorKept
+End Function
+
+Public Function ToastColorText() As String
+    EnsureLoaded
+    ToastColorText = g_ToastColorText
+End Function
+
+' --- Alertes nouveau mail par boite (modInboxAlert, v3.15) ---
+Public Function InboxAlertEnabled() As Boolean
+    EnsureLoaded
+    InboxAlertEnabled = g_InboxAlertEnabled
+End Function
+
+Public Function InboxAlertUnreadOnly() As Boolean
+    EnsureLoaded
+    InboxAlertUnreadOnly = g_InboxAlertUnreadOnly
+End Function
+
+Public Function InboxAlertSkipIfForeground() As Boolean
+    EnsureLoaded
+    InboxAlertSkipIfForeground = g_InboxAlertSkipIfForeground
+End Function
+
+Public Function InboxAlertGroupMs() As Long
+    EnsureLoaded
+    InboxAlertGroupMs = g_InboxAlertGroupMs
+    If InboxAlertGroupMs < 250 Then InboxAlertGroupMs = 250
+End Function
+
+Public Function InboxAlertDurationMs() As Long
+    EnsureLoaded
+    InboxAlertDurationMs = g_InboxAlertDurationMs
+End Function
+
+Public Function InboxAlertDefaultColor() As String
+    EnsureLoaded
+    InboxAlertDefaultColor = g_InboxAlertDefaultColor
+    If Len(InboxAlertDefaultColor) = 0 Then InboxAlertDefaultColor = "#1565C0"
+End Function
+
+Public Function InboxAlertDefaultSound() As String
+    EnsureLoaded
+    InboxAlertDefaultSound = g_InboxAlertDefaultSound
+End Function
+
+'=============================================================================
+' v3.18 (audit 11/2026) : getters des nouvelles cles.
+'=============================================================================
+
+' ToastOnManualFiling (F10-12) : False (defaut) = pas de toast "Range dans"
+' apres un classement MANUEL ; les classements faits sans geste de
+' l'utilisateur (reponse rangee a sa place, envoye classe seul) gardent le
+' leur. Lu par modQuickMove avant modNotify.NotifyFiled.
+Public Function ToastOnManualFiling() As Boolean
+    EnsureLoaded
+    ToastOnManualFiling = g_ToastOnManualFiling
+End Function
+
+' BirthdayCalendarFocusFirst (F10-02, choix A) : False (defaut) = la vue
+' anniversaires ne met plus le calendrier au premier plan.
+Public Function BirthdayCalendarFocusFirst() As Boolean
+    EnsureLoaded
+    BirthdayCalendarFocusFirst = g_BirthdayCalendarFocusFirst
+End Function
+
+' OutlookDefaultSlotMinutes (F6-04) : duree (minutes) qu'Outlook donne a une
+' fiche de rendez-vous neuve (30 par defaut). Une fiche qui arrive avec une
+' autre duree (plage choisie a la souris, .ics importe) la garde.
+Public Function OutlookDefaultSlotMinutes() As Long
+    EnsureLoaded
+    OutlookDefaultSlotMinutes = g_OutlookDefaultSlot
+    If OutlookDefaultSlotMinutes <= 0 Then OutlookDefaultSlotMinutes = 30
+End Function
+
+' DueCachePath (F4-07) : petit fichier texte des echeances du suivi des
+' mails, tenu a jour a chaque enregistrement du classeur et lu par le
+' rappel du matin sans ouvrir Excel. Nom FIXE dans le dossier des sorties
+' (<outil>\Sorties\suivi-echeances.txt ; ancien emplacement : a plat), pour
+' que le classeur le retrouve seul (dossier de l'outil memorise dans le
+' registre : ClassicOutlookToolkit\Paths\ToolkitDir, puis \Sorties).
+Public Function DueCachePath() As String
+    DueCachePath = MacroVBADir() & "\" & DUE_CACHE_FILENAME
+End Function
+
+' ConfiguredLogLevel (F10-03) : niveau de journal de config.ini
+' (DefaultLogLevel, defaut 1 = INFO), lu dans le fichier SANS passer par
+' LoadConfig. Utilise par modDebugLog pour retrouver son niveau apres une
+' remise a zero du projet VBA (aucune boucle : ne journalise rien d'autre
+' qu'une valeur illisible, une fois).
+Public Function ConfiguredLogLevel() As Long
+    ConfiguredLogLevel = CfgL("DefaultLogLevel", DEFAULT_LOG_LEVEL)
+End Function
+
+'=============================================================================
+' PACK v3 : getters manquants (modOneNote lisait g_TimeTrackingFilename en
+' direct ; aucun getter pour Language, SignatureBookmark, OneNoteNotebookN,
+' ProjectCodeLength, ContractYearPrefix, OpportunityTypes,
+' OpportunityNumberLength, CrossCodeLength) + getters des nouvelles cles.
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+Public Function TimeTrackingFilename() As String
+    EnsureLoaded
+    TimeTrackingFilename = g_TimeTrackingFilename
+End Function
+
+Public Function Language() As String
+    EnsureLoaded
+    Language = g_Language
+End Function
+
+Public Function SignatureBookmark() As String
+    EnsureLoaded
+    SignatureBookmark = g_SignatureBookmark
+End Function
+
+Public Function OneNoteNotebook(ByVal n As Long) As String
+    EnsureLoaded
+    Select Case n
+        Case 1: OneNoteNotebook = g_OneNoteNotebook1
+        Case 2: OneNoteNotebook = g_OneNoteNotebook2
+        Case 3: OneNoteNotebook = g_OneNoteNotebook3
+        Case Else: OneNoteNotebook = ""
+    End Select
+End Function
+
+Public Function AnthropicApiKey() As String
+    EnsureLoaded
+    AnthropicApiKey = g_AnthropicApiKey
+End Function
+
+Public Function ProjectCodeLength() As Long
+    EnsureLoaded
+    ProjectCodeLength = g_ProjectCodeLength
+    If ProjectCodeLength < 1 Then ProjectCodeLength = 4
+End Function
+
+Public Function ContractYearPrefix() As String
+    EnsureLoaded
+    ContractYearPrefix = g_ContractYearPrefix
+End Function
+
+Public Function OpportunityTypes() As String
+    EnsureLoaded
+    OpportunityTypes = g_OpportunityTypes
+End Function
+
+Public Function OpportunityNumberLength() As Long
+    EnsureLoaded
+    OpportunityNumberLength = g_OpportunityNumberLength
+    If OpportunityNumberLength < 1 Then OpportunityNumberLength = 4
+End Function
+
+Public Function CrossCodeLength() As Long
+    EnsureLoaded
+    CrossCodeLength = g_CrossCodeLength
+End Function
+
+Public Function PersonalCategory() As String
+    EnsureLoaded
+    PersonalCategory = g_PersonalCategory
+    If Len(PersonalCategory) = 0 Then PersonalCategory = "Personnel"
+End Function
+
+Public Function PersonalCategoryAlt() As String
+    EnsureLoaded
+    PersonalCategoryAlt = g_PersonalCategoryAlt
+End Function
+
+Public Function InternalTaskCategory() As String
+    EnsureLoaded
+    InternalTaskCategory = g_InternalTaskCategory
+End Function
+
+Public Function CommercialCategory() As String
+    EnsureLoaded
+    CommercialCategory = g_CommercialCategory
+End Function
+
+Public Function ContractLabelOpportunity() As String
+    EnsureLoaded
+    ContractLabelOpportunity = g_ContractLabelOpportunity
+End Function
+
+Public Function ContractLabelDefault() As String
+    EnsureLoaded
+    ContractLabelDefault = g_ContractLabelDefault
+End Function
+
+Public Function SuspicionKeywords() As String
+    EnsureLoaded
+    SuspicionKeywords = g_SuspicionKeywords
+End Function
+
+'=============================================================================
+' IsPersonalCategoryName (pack v3) : True si le nom de categorie donne est la
+' categorie "personnel" configuree (ou sa variante courte). Comparaison
+' insensible a la casse, sur un nom DEJA isole (pas la liste complete).
+'=============================================================================
+Public Function IsPersonalCategoryName(ByVal catName As String) As Boolean
+    Dim c As String
+    c = Trim$(catName)
+    If Len(c) = 0 Then Exit Function
+    If StrComp(c, PersonalCategory(), vbTextCompare) = 0 Then
+        IsPersonalCategoryName = True
+    ElseIf Len(PersonalCategoryAlt()) > 0 Then
+        If StrComp(c, PersonalCategoryAlt(), vbTextCompare) = 0 Then IsPersonalCategoryName = True
+    End If
+End Function
+
+'=============================================================================
+' ContainsPersonalCategory (pack v3) : True si la liste de categories d'un
+' item (separateurs , ; |) contient la categorie "personnel" configuree.
+' Remplace les tests InStr(cats, "Personnel") disperses dans 4 modules.
+'=============================================================================
+Public Function ContainsPersonalCategory(ByVal cats As String) As Boolean
+    If Len(cats) = 0 Then Exit Function
+    Dim tmp As String
+    tmp = Replace(Replace(cats, ";", ","), "|", ",")
+    Dim parts() As String, i As Long
+    parts = Split(tmp, ",")
+    For i = LBound(parts) To UBound(parts)
+        If IsPersonalCategoryName(parts(i)) Then
+            ContainsPersonalCategory = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+'=============================================================================
+' ConfigLoaded
+' True si un fichier config.ini a effectivement ete charge.
+'=============================================================================
+Public Function ConfigLoaded() As Boolean
+    EnsureConfigLoaded
+    ConfigLoaded = mCfgLoaded
+End Function
+
+'=============================================================================
+' AllConfigKeys
+' Collection des cles chargees (pour diagnostic). Toujours en lowercase.
+'=============================================================================
+Public Function AllConfigKeys() As Collection
+    Dim c As New Collection
+    On Error Resume Next
+    EnsureConfigLoaded
+    If Not (mCfg Is Nothing) Then
+        Dim k As Variant
+        For Each k In mCfg.Keys
+            c.Add CStr(k)
+        Next k
+    End If
+    Set AllConfigKeys = c
+End Function
+
+'=============================================================================
+' EnsureConfigLoaded (interne)
+' Charge config.ini une seule fois. Cree mCfg meme si le fichier est absent
+' (dictionnaire vide) pour que les appels suivants soient stables.
+' v3.18 (F2-08) : un seul essai par chargement, fichier absent compris
+' (mCfgTried ; avant, chaque Cfg() refaisait la lecture et un Dir() sur le
+' chemin OneDrive tant que config.ini manquait). ReloadConfig relance un
+' essai. Existence testee par FSO (HasConfig) : Dir() remettait a zero la
+' boucle Dir$ en cours chez l'appelant.
+'=============================================================================
+Private Sub EnsureConfigLoaded()
+    On Error GoTo ErrH
+    If mCfgTried And Not (mCfg Is Nothing) Then Exit Sub
+    mCfgTried = True
+
+    Set mCfg = CreateObject("Scripting.Dictionary")
+    mCfg.CompareMode = 1   ' TextCompare (insensible a la casse, mais on stocke deja en LCase)
+    mCfgLoaded = False
+
+    Dim path As String
+    path = ConfigPath()
+    If Not HasConfig(ToolkitDir()) Then
+        ' Pas de fichier : dictionnaire vide, defauts utilises partout.
+        Exit Sub
+    End If
+
+    ' Lecture du fichier ENTIER en un bloc, puis decoupage tolerant aux
+    ' terminateurs de ligne (CRLF Windows, CR Mac classique, LF Unix).
+    ' Motif : Line Input #f casse uniquement sur CR/CRLF. Un config.ini
+    ' reenregistre en LF seul (editeur Unix) est avale comme une unique
+    ' ligne geante, commencant par ';' (en-tete commentaire), donc 0 cle
+    ' lue. Ce bug etait silencieux : les defauts codes masquaient l'absence
+    ' de chargement. (v3.4)
+    Dim f As Integer, contenu As String
+    Dim eqPos As Long, k As String, v As String
+    f = FreeFile
+    Open path For Input As #f
+    If LOF(f) > 0 Then
+        contenu = Input$(LOF(f), f)
+    End If
+    Close #f
+
+    ' Normaliser tous les terminateurs vers vbLf avant Split.
+    contenu = Replace(contenu, vbCrLf, vbLf)
+    contenu = Replace(contenu, vbCr, vbLf)
+
+    Dim lignes() As String
+    lignes = Split(contenu, vbLf)
+
+    Dim i As Long, line As String
+    For i = LBound(lignes) To UBound(lignes)
+        line = Trim$(lignes(i))
+        If Len(line) = 0 Then GoTo NextLine
+        If Left$(line, 1) = ";" Or Left$(line, 1) = "#" Then GoTo NextLine
+        If Left$(line, 1) = "[" Then GoTo NextLine   ' section ignoree (parse plat)
+        eqPos = InStr(line, "=")
+        If eqPos < 2 Then GoTo NextLine               ' pas de cle valide
+        k = LCase$(Trim$(Left$(line, eqPos - 1)))
+        v = Trim$(Mid$(line, eqPos + 1))
+        If Len(k) > 0 Then mCfg(k) = v                ' derniere occurrence gagne
+NextLine:
+    Next i
+
+    mCfgLoaded = True
+    modDebugLog.DInfo MOD_NAME, "config.ini charge (" & mCfg.count & " cles)"
+    Exit Sub
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "EnsureConfigLoaded err " & Err.Number & _
+        " - " & Err.Description
+    ' On garde un dictionnaire vide : defauts partout, pas de plantage.
+    If mCfg Is Nothing Then Set mCfg = CreateObject("Scripting.Dictionary")
+    CloseQuietly f
+    ' v3.18 : erreur de LECTURE (verrou OneDrive passager...) : nouvel essai
+    ' au prochain appel, comme avant. Seul le fichier absent est definitif.
+    mCfgTried = False
+End Sub
+
+' Ferme un numero de fichier sans jamais lever d'erreur (appelable depuis un
+' gestionnaire d'erreur actif). 0 = rien a fermer.
+Private Sub CloseQuietly(ByVal fileNum As Integer)
+    On Error Resume Next
+    If fileNum <> 0 Then Close #fileNum
+End Sub
+
+'=============================================================================
+' Resolution interne du Bureau (logique calquee sur modOneNote.GetDesktopPath)
+'=============================================================================
+Private Function ResolveDesktopPath() As String
+    ' Priorite 1 : WScript.Shell.SpecialFolders("Desktop")
+    ' -> suit la redirection OneDrive (Bureau / Desktop selon la langue Windows)
+    On Error Resume Next
+    Dim sH As Object
+    Set sH = CreateObject("WScript.Shell")
+    Dim p As String
+    p = sH.SpecialFolders("Desktop")
+    If Err.Number = 0 And Len(p) > 0 Then
+        Dim fso As Object
+        Set fso = CreateObject("Scripting.FileSystemObject")
+        If fso.FolderExists(p) Then
+            On Error GoTo 0
+            ResolveDesktopPath = p
+            Exit Function
+        End If
+    End If
+    Err.Clear
+
+    ' Fallbacks : emplacements connus. La variable OneDriveCommercial est
+    ' generique (independante du nom de l'organisation) : elle pointe la
+    ' racine OneDrive Entreprise quel que soit le tenant. Puis OneDrive
+    ' perso, puis Bureau/Desktop local.
+    Dim candidats As Variant
+    candidats = Array( _
+        Environ("OneDriveCommercial") & "\Bureau", _
+        Environ("OneDriveCommercial") & "\Desktop", _
+        Environ("OneDrive") & "\Bureau", _
+        Environ("OneDrive") & "\Desktop", _
+        Environ("USERPROFILE") & "\OneDrive\Bureau", _
+        Environ("USERPROFILE") & "\OneDrive\Desktop", _
+        Environ("USERPROFILE") & "\Bureau", _
+        Environ("USERPROFILE") & "\Desktop")
+
+    Dim fso2 As Object
+    Set fso2 = CreateObject("Scripting.FileSystemObject")
+    Dim candidat As Variant
+    For Each candidat In candidats
+        If Len(candidat) > 0 Then
+            If fso2.FolderExists(CStr(candidat)) Then
+                ResolveDesktopPath = CStr(candidat)
+                On Error GoTo 0
+                Exit Function
+            End If
+        End If
+    Next candidat
+
+    ' Dernier recours
+    ResolveDesktopPath = Environ("USERPROFILE")
+    On Error GoTo 0
+End Function
+
+' =====================================================================
+' === HELPERS CODES METIER (opportunites) ============================
+' =====================================================================
+
+'=============================================================================
+' IsOpportunity
+' True si la chaine correspond a un code opportunite, pour l'un des types
+' configures (g_OpportunityTypes, ex. "OP"). Reproduit le test
+' x Like "20##_OP_####" mais pilote par config (plusieurs types via |).
+' (## = annee 2000-2099 ; #### = numero de g_OpportunityNumberLength chiffres.)
+'=============================================================================
+Public Function IsOpportunity(ByVal s As String) As Boolean
+    On Error Resume Next
+    EnsureLoaded
+    Dim types() As String, i As Long, pat As String
+    types = Split(g_OpportunityTypes, "|")
+    For i = LBound(types) To UBound(types)
+        If Len(Trim$(types(i))) > 0 Then
+            pat = "20##_" & Trim$(types(i)) & "_" & _
+                  String(g_OpportunityNumberLength, "#")
+            If s Like pat Then
+                IsOpportunity = True
+                Exit Function
+            End If
+        End If
+    Next i
+End Function
+
+'=============================================================================
+' ScanOpportunityCode (pack v3 - A3)
+' Renvoie le 1er code opportunite trouve dans txt ("20YY_<type>_<N chiffres>"),
+' sinon "". Remplace les fenetres glissantes de 12 caracteres codees en dur
+' dans modProjectTag (ScanOpportunity / IsValidProjectTag) : la largeur est
+' DERIVEE de la config (types et longueur du numero), type par type.
+'=============================================================================
+Public Function ScanOpportunityCode(ByVal txt As String) As String
+    On Error Resume Next
+    EnsureLoaded
+    ScanOpportunityCode = ""
+    Dim types() As String, i As Long, pat As String, win As Long, p As Long
+    types = Split(g_OpportunityTypes, "|")
+    For i = LBound(types) To UBound(types)
+        If Len(Trim$(types(i))) > 0 Then
+            pat = "20##_" & Trim$(types(i)) & "_" & String(g_OpportunityNumberLength, "#")
+            win = Len(pat)
+            For p = 1 To Len(txt) - (win - 1)
+                If Mid$(txt, p, win) Like pat Then
+                    ScanOpportunityCode = Mid$(txt, p, win)
+                    Exit Function
+                End If
+            Next p
+        End If
+    Next i
+End Function
+
+'=============================================================================
+' ContainsOpportunityToken
+' True si la chaine contient un token de type opportunite entoure de "_"
+' (ex. "_OP_"), pour l'un des types configures. Reproduit le test
+' historique InStr(s, "_OP_") > 0 (plusieurs types possibles via |).
+'=============================================================================
+Public Function ContainsOpportunityToken(ByVal s As String) As Boolean
+    On Error Resume Next
+    EnsureLoaded
+    Dim types() As String, i As Long
+    types = Split(g_OpportunityTypes, "|")
+    For i = LBound(types) To UBound(types)
+        If Len(Trim$(types(i))) > 0 Then
+            If InStr(s, "_" & Trim$(types(i)) & "_") > 0 Then
+                ContainsOpportunityToken = True
+                Exit Function
+            End If
+        End If
+    Next i
+End Function
+
+'=============================================================================
+' EscapeRegex (interne)
+' Echappe les caracteres speciaux regex dans une chaine litterale, pour
+' qu'un prefixe metier (g_ProjectPrefix, g_ContractYearPrefix) puisse etre
+' insere dans un pattern sans casser la regex. Cas usuels (DOSS, 202) : aucun
+' caractere special, renvoi inchange.
+'=============================================================================
+Private Function EscapeRegex(ByVal s As String) As String
+    Dim i As Long, ch As String, out As String
+    Const SPECIAUX As String = "\.^$*+?()[]{}|"
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        If InStr(SPECIAUX, ch) > 0 Then out = out & "\"
+        out = out & ch
+    Next i
+    EscapeRegex = out
+End Function
+
+'=============================================================================
+' A (helper accents)
+' Source de verite unique pour les chaines UI accentuees. Decode des
+' marqueurs ASCII inline "~X" en caracteres accentues, ce qui permet de
+' garder le source 100% ASCII (immunise au cycle export .txt / import VBE,
+' ou les accents litteraux se corrompent) tout en affichant correctement.
+'
+' A utiliser pour TOUTE chaine visible (MsgBox / InputBox / titres /
+' StatusBar). NE PAS utiliser pour les chaines fonctionnelles (categories
+' Outlook comparees, DASL, cles config, chemins, noms de fichiers) ni pour
+' les logs (DInfo/DError restent ASCII).
+'
+' Table des marqueurs (reconstruite a partir des usages du projet) :
+'   ~e -> e accent aigu        (ChrW 233)
+'   ~f -> e accent grave       (ChrW 232)
+'   ~a -> a accent grave       (ChrW 224)
+'   ~E -> E majuscule aigu     (ChrW 201)
+'   ~i -> i accent circonflexe (ChrW 238)
+'   ~o -> o accent circonflexe (ChrW 244)
+'   ~x -> e accent circonflexe (ChrW 234)   (pack v3)
+'   ~c -> c cedille             (ChrW 231)   (pack v3)
+'   ~u -> u accent circonflexe (ChrW 251)   (pack v3)
+'   ~U -> u accent grave       (ChrW 249)   (pack v3)
+'   ~A -> a accent circonflexe (ChrW 226)   (pack v3)
+'   ~y -> i trema              (ChrW 239)   (pack v3)
+'   ~I -> I accent circonflexe (ChrW 206)   (pack v3 : "BO~ITES" du projet analytics)
+' Un "~" non suivi d'une lettre connue est laisse tel quel.
+' PACK v3 : avant, "fen~etre" / "m~eme" / "~etre" etaient ecrits avec ~e
+' (e aigu) faute de marqueur e-circonflexe : 25 libelles affichaient
+' "fenetre" avec un accent aigu. Marqueur ~x ajoute, occurrences corrigees.
+'=============================================================================
+Public Function LangIsEN() As Boolean
+    EnsureLoaded
+    LangIsEN = (g_Language = "EN")
+End Function
+
+Public Function A(ByVal s As String) As String
+    Dim out As String, i As Long, n As Long, ch As String, nx As String
+    n = Len(s)
+    i = 1
+    Do While i <= n
+        ch = Mid$(s, i, 1)
+        If ch = "~" And i < n Then
+            nx = Mid$(s, i + 1, 1)
+            Select Case nx
+                Case "e": out = out & ChrW$(233): i = i + 2
+                Case "f": out = out & ChrW$(232): i = i + 2
+                Case "a": out = out & ChrW$(224): i = i + 2
+                Case "E": out = out & ChrW$(201): i = i + 2
+                Case "i": out = out & ChrW$(238): i = i + 2
+                Case "o": out = out & ChrW$(244): i = i + 2
+                Case "x": out = out & ChrW$(234): i = i + 2
+                Case "c": out = out & ChrW$(231): i = i + 2
+                Case "u": out = out & ChrW$(251): i = i + 2
+                Case "U": out = out & ChrW$(249): i = i + 2
+                Case "A": out = out & ChrW$(226): i = i + 2
+                Case "y": out = out & ChrW$(239): i = i + 2
+                Case "I": out = out & ChrW$(206): i = i + 2
+                Case Else
+                    ' Marqueur inconnu : on garde le ~ tel quel.
+                    out = out & ch
+                    i = i + 1
+            End Select
+        Else
+            out = out & ch
+            i = i + 1
+        End If
+    Loop
+    A = out
+End Function
+
+'=============================================================================
+' T (helper langue UI)
+' Choisit la chaine a afficher selon g_Language ("FR" par defaut, ou "EN").
+'   T(fr, en) -> en si g_Language="EN" ET en non vide, sinon fr.
+' Le repli FR (en="") garantit que le commutateur ne casse jamais l'UI, meme
+' a moitie traduite. Les deux chaines passent par A() : le FR decode ses
+' marqueurs d'accents (~e, ~f...), l'EN (nativement ASCII) est inchange.
+'
+' A utiliser pour TOUTE chaine visible (MsgBox / InputBox / titres /
+' StatusBar), exactement comme A(). NE PAS utiliser pour les chaines
+' fonctionnelles (categories Outlook comparees, DASL, cles config, chemins,
+' noms de fichiers) ni pour les logs (DInfo/DError restent ASCII, FR).
+'
+' Exemple :
+'   MsgBox T("Dossier d~ej~a rang~e.", "Already filed."), vbInformation
+'=============================================================================
+Public Function T(ByVal fr As String, ByVal en As String) As String
+    EnsureLoaded
+    If g_Language = "EN" And Len(en) > 0 Then
+        T = A(en)
+    Else
+        T = A(fr)
+    End If
+End Function
+
+' =====================================================================
+' === HELPERS CODES METIER (tags & scanners de projet) ===============
+' =====================================================================
+' Detection des codes pilotee par les briques de config (prefixes,
+' longueurs, types). Le comportement s'adapte entierement aux valeurs de
+' config.ini, sans toucher au code.
+' CRITIQUE : ces helpers alimentent la validation de tag (anti-faux-retag).
+' Toute modification doit preserver l'ensemble des chaines reconnues.
+
+'=============================================================================
+' ProjectPrefixUC : prefixe projet en majuscules (cache simple).
+'=============================================================================
+Public Function ProjectPrefixUC() As String
+    EnsureLoaded
+    ProjectPrefixUC = UCase$(g_ProjectPrefix)
+End Function
+
+'=============================================================================
+' ContainsProjectCode
+' True si le texte contient <prefixe><N chiffres> (ex. "DOSS1234").
+' Pilote par config (prefixe + longueur). Insensible a la casse.
+'=============================================================================
+Public Function ContainsProjectCode(ByVal s As String) As Boolean
+    On Error Resume Next
+    EnsureLoaded
+    ' Pack v3 : aligne sur ScanProjectCode (EXACTEMENT N chiffres). L'ancien
+    ' Like "*PFX####*" acceptait aussi PFX12345 (5 chiffres).
+    ContainsProjectCode = (Len(ScanProjectCode(s)) = g_ProjectCodeLength)
+End Function
+
+'=============================================================================
+' ScanProjectCode
+' Cherche <prefixe> suivi d'EXACTEMENT g_ProjectCodeLength chiffres et
+' renvoie ces chiffres (sinon ""). Pilote par config (prefixe + longueur).
+'=============================================================================
+Public Function ScanProjectCode(ByVal txt As String) As String
+    On Error Resume Next
+    EnsureLoaded
+    ScanProjectCode = ""
+    Dim pfx As String: pfx = UCase$(g_ProjectPrefix)
+    Dim lp As Long: lp = Len(pfx)
+    Dim up As String: up = UCase$(txt)
+    Dim pos As Long
+    pos = InStr(1, up, pfx)
+    Do While pos > 0
+        Dim j As Long: j = pos + lp
+        Dim num As String: num = ""
+        Do While j <= Len(txt)
+            Dim ch As String: ch = Mid$(txt, j, 1)
+            If ch >= "0" And ch <= "9" Then
+                num = num & ch
+                j = j + 1
+            Else
+                Exit Do
+            End If
+        Loop
+        If Len(num) = g_ProjectCodeLength Then
+            ScanProjectCode = num
+            Exit Function
+        End If
+        pos = InStr(pos + 1, up, pfx)
+    Loop
+End Function
+
+'=============================================================================
+' FindContractCode
+' Renvoie le 1er code contrat trouve (fenetre glissante "20##_<N chiffres>"),
+' sinon "". Pilote par config (prefixe annee + longueur du numero).
+' (Annee 20## = 2000-2099 ; un code opportunite "20XX_OP_..." ne matche pas,
+'  les lettres O/T ne pouvant tenir une position chiffre #.)
+'=============================================================================
+Public Function FindContractCode(ByVal txt As String) As String
+    On Error Resume Next
+    EnsureLoaded
+    FindContractCode = ""
+    Dim win As Long
+    win = 4 + 1 + g_ContractNumberLength   ' "20" + 2 chiffres + "_" + N chiffres
+    ' Pack v3 : le separateur accepte _ OU - comme le regex g_ContractPattern
+    ' (avant : "_" seul ici, "[_\-]" dans le regex -> detections divergentes).
+    Dim pat As String
+    pat = "20##[_-]" & String(g_ContractNumberLength, "#")
+    Dim i As Long
+    For i = 1 To Len(txt) - (win - 1)
+        Dim x As String: x = Mid$(txt, i, win)
+        If x Like pat Then
+            FindContractCode = x
+            Exit Function
+        End If
+    Next i
+End Function
+
+'=============================================================================
+' ContainsContractCode : True si FindContractCode renvoie un resultat.
+'=============================================================================
+Public Function ContainsContractCode(ByVal s As String) As Boolean
+    ContainsContractCode = (Len(FindContractCode(s)) > 0)
+End Function
+
+'=============================================================================
+' ContainsCrossCode
+' True si le texte contient <prefixeTransversal><N chiffres> (ex. "A/A1").
+' Pilote par config (prefixe transversal + longueur). Insensible a la casse.
+'=============================================================================
+Public Function ContainsCrossCode(ByVal s As String) As Boolean
+    On Error Resume Next
+    EnsureLoaded
+    Dim pfx As String: pfx = UCase$(g_CrossPrefix)
+    Dim win As Long: win = Len(pfx) + g_CrossCodeLength
+    Dim pat As String: pat = pfx & String(g_CrossCodeLength, "#")
+    Dim c As String: c = UCase$(s)
+    Dim i As Long
+    For i = 1 To Len(c) - (win - 1)
+        If Mid$(c, i, win) Like pat Then
+            ContainsCrossCode = True
+            Exit Function
+        End If
+    Next i
+End Function

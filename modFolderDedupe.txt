@@ -1,0 +1,922 @@
+Option Explicit
+
+'==============================================================================
+' modFolderDedupe v1.1  (2026-12-23)
+' Purpose (EN): removes duplicate emails from ONE folder. When the same email
+'   is present several times in the folder, one copy stays and the others go
+'   to Deleted Items (recoverable). Subfolders are not touched. The folder is
+'   read in list mode (Folder.GetTable): no email is opened, and nothing is
+'   changed until the user has seen the count and confirmed.
+'
+' Dedoublonne les mails d'UN dossier : quand le meme mail y figure en
+' plusieurs exemplaires, un exemplaire reste et les autres partent dans
+' "Elements supprimes" (recuperables). Les sous-dossiers ne sont pas touches.
+'
+'------------------------------------------------------------------------------
+' Points d'entree
+'   DeduplicateFolder   Commande (ruban / acces rapide) : agit sur le dossier
+'                       AFFICHE dans la fenetre Outlook active.
+'   DedupeFolder(fld)   Fonction reutilisable par un autre module : meme
+'                       deroule sur le dossier recu. Retour : nombre de
+'                       doublons supprimes ; 0 = aucun doublon ou liste
+'                       seulement ; -1 = refus, annulation ou erreur.
+'   DedupeKey(...)      Regle "meme mail" (publique pour etre testee seule).
+'
+'------------------------------------------------------------------------------
+' Deroule
+'   1. Garde-fous : dossier de mails, pas un dossier de recherche, pas dans
+'      "Elements supprimes" (une suppression y serait definitive).
+'   2. Analyse en LECTURE SEULE, en mode liste (une ligne par element).
+'   3. Aucun doublon : un toast, fin.
+'   4. Bilan chiffre, puis [Supprimer] [Voir la liste] [Annuler] (Entree et
+'      Echap = Annuler). "Voir la liste" ecrit la liste dans
+'      Sorties\FolderDedupe-list.txt, l'ouvre dans le Bloc-notes et s'arrete
+'      la : rien n'est supprime, on relance ensuite pour supprimer.
+'   5. Suppression : chaque doublon est relu par son identifiant puis
+'      supprime (Item.Delete = vers "Elements supprimes"). Toast de fin.
+'      Toutes les 3 minutes : [Continuer] (d'office apres 15 s) ou [Arreter]
+'      (v1.1). Arretee, la suppression se reprend en relancant la commande.
+'
+'------------------------------------------------------------------------------
+' Quand deux mails sont-ils "le meme" ?
+'   - Regle principale : meme identifiant Internet (Message-ID, pose a
+'     l'envoi : toutes les copies d'un mail le partagent), meme date d'envoi
+'     a la seconde et meme presence de pieces jointes. La date d'envoi
+'     ecarte les expediteurs defaillants qui reutilisent un identifiant
+'     (certains scanners, certaines applications).
+'   - Mail sans identifiant (rare : anciens mails importes) : meme date
+'     d'envoi a la seconde, meme expediteur, meme objet, memes destinataires
+'     (ligne "A") et meme presence de pieces jointes.
+'   - Mail sans identifiant et jamais envoye (brouillon) : jamais un doublon.
+'   - Dans le doute, les deux mails restent.
+'   Ne sont PAS compares : invitations et reponses de reunion, accuses,
+'   rapports de non-remise (seuls les elements de classe IPM.Note le sont).
+'
+' Quel exemplaire reste ?
+'   1. celui qui porte un drapeau de suivi ou une categorie ;
+'   2. sinon le plus ancien (date de reception) ;
+'   3. sinon le premier de la liste.
+'   Avant de supprimer les doublons d'un mail, l'exemplaire a garder est
+'   relu : s'il n'est plus dans le dossier, ses doublons sont laisses.
+'
+'------------------------------------------------------------------------------
+' Contraintes / pieges
+'   - Late binding, pas de UserForm, aucune Declare.
+'   - Colonnes de la table ajoutees une par une. Une colonne refusee par la
+'     boite n'elargit jamais la regle "meme mail" : sans date d'envoi ou sans
+'     indicateur de pieces jointes, rien n'est compare (message) ; sans
+'     identifiant Internet, seule la regle de repli sert ; sans objet,
+'     expediteur ou destinataires, la regle de repli est abandonnee. Drapeau,
+'     categories et date de reception ne servent qu'au choix de l'exemplaire
+'     garde.
+'   - Suppression en deux temps (identifiants releves par la table, puis
+'     GetItemFromID + Delete), meme schema que modFolderMerge v2.1.
+'   - Une seule passe a la fois ; traitements lourds differes reportes
+'     pendant l'analyse et la suppression (modDefer.BeginHeavy / EndHeavy).
+'   - Le journal ne recoit que des nombres et le nom du dossier, jamais un
+'     objet de mail. La liste (Bloc-notes) reste sur le poste.
+'   - Aucune cle de config.ini.
+'
+' Dependances : modConfig (T, MacroVBADir), modCommon (TickMs, ElapsedMs),
+'   modContactCommon (WriteUtf8, IsInDeletedItems), modDefer (BeginHeavy /
+'   EndHeavy), modMsgBoxCustom (Confirm3), modUi (Fail, Inform, Toast),
+'   modDebugLog, Scripting.Dictionary (late binding).
+'
+'------------------------------------------------------------------------------
+' v1.1 (2026-12-23) : GROS DOSSIERS. 5 997 doublons supprimes d'une traite
+'   le 09/12 : Outlook bloque 10 minutes 26, sans annonce ni moyen d'arreter.
+'   (a) Le bilan annonce la duree estimee ; (b) toutes les 3 minutes, une
+'   question avec le nombre fait, le nombre restant et la duree restante :
+'   Continuer (d'office au bout de 15 s) ou Arreter la ; (c) la main est
+'   rendue a Outlook plus souvent (toutes les 5 suppressions, et non 20).
+' v1.0 (2026-12-09) : creation.
+' Historique des versions -> CHANGELOG.
+'==============================================================================
+
+Private Const MOD_NAME As String = "FoldDedup"
+Private Const MOD_VERSION As String = "v1.1 - 2026-12-23"
+
+' --- Proprietes lues en mode liste ---
+Private Const PR_INTERNET_MESSAGE_ID As String = "http://schemas.microsoft.com/mapi/proptag/0x1035001F"
+Private Const PR_DISPLAY_TO As String = "http://schemas.microsoft.com/mapi/proptag/0x0E04001F"
+Private Const PR_HASATTACH As String = "http://schemas.microsoft.com/mapi/proptag/0x0E1B000B"
+Private Const PR_FLAG_STATUS As String = "http://schemas.microsoft.com/mapi/proptag/0x10900003"
+' --- Type du dossier (2 = dossier de recherche) ---
+Private Const PR_FOLDER_TYPE As String = "http://schemas.microsoft.com/mapi/proptag/0x36010003"
+Private Const FOLDER_TYPE_SEARCH As Long = 2
+
+Private Const OL_MAIL_ITEM As Long = 0
+Private Const MAIL_CLASS As String = "ipm.note"      ' IPM.Note et variantes
+' Separateur des champs d'une cle : un saut de ligne, qu'aucun objet, nom
+' d'expediteur ou liste de destinataires ne contient.
+Private Const KEY_SEP As String = vbLf
+Private Const ROW_CAP_START As Long = 1024
+Private Const MAX_ROWS As Long = 500000              ' garde-fou volume
+Private Const BIG_FOLDER As Long = 5000              ' au-dela : toast "recherche en cours"
+Private Const BIG_DELETE As Long = 100               ' au-dela : toast "suppression en cours"
+Private Const PATH_SHOWN_MAX As Long = 160           ' chemin affiche dans le bilan
+Private Const LIST_FILE As String = "FolderDedupe-list.txt"
+' v1.1 : duree mesuree d'une suppression (5 997 en 626,5 s), duree d'une
+' tranche avant la question "continuer ?", reponse d'office, frequence des
+' pauses rendues a Outlook.
+Private Const DELETE_MS_EST As Long = 105
+Private Const SLICE_MS As Long = 180000
+Private Const ASK_TIMEOUT_MS As Long = 15000
+Private Const YIELD_EVERY As Long = 5
+
+' --- Etat d'une passe (remis a zero au lancement, libere a la fin) ---
+Private mBusy As Boolean
+Private mKeys As Object                  ' Scripting.Dictionary : cle -> numero de groupe
+
+' Position (base 0) de chaque colonne dans une ligne de table ; -1 = absente.
+Private mColEid As Long
+Private mColClass As Long
+Private mColSubject As Long
+Private mColSent As Long
+Private mColReceived As Long
+Private mColSender As Long
+Private mColMsgId As Long
+Private mColTo As Long
+Private mColAttach As Long
+Private mColCategories As Long
+Private mColFlag As Long
+Private mFallbackOk As Boolean           ' regle de repli possible (objet, expediteur, destinataires lus)
+
+' Une entree par mail compare (indice 1..mRowCount).
+Private mRowCount As Long
+Private mRowCap As Long
+Private mEid() As String                 ' identifiant Outlook de l'element
+Private mWhen() As Date                  ' reception, sinon envoi (0 = inconnue)
+Private mSender() As String
+Private mSubject() As String
+Private mScore() As Long                 ' 1 = drapeau ou categorie
+Private mNext() As Long                  ' mail suivant du meme groupe (0 = fin)
+
+' Une entree par mail distinct (indice 1..mGroupCount).
+Private mGroupCount As Long
+Private mGroupCap As Long
+Private mGrpKeeper() As Long             ' mail garde
+Private mGrpCount() As Long              ' nombre d'exemplaires
+Private mGrpLast() As Long               ' dernier exemplaire lu (tete de chaine)
+
+' Compteurs du bilan.
+Private mMails As Long                   ' mails lus (compares + non comparables)
+Private mOthers As Long                  ' elements qui ne sont pas des mails
+Private mNoKey As Long                   ' mails non comparables (brouillons)
+Private mDupCount As Long                ' doublons (exemplaires en trop)
+Private mDupGroups As Long               ' mails presents en plusieurs exemplaires
+
+'==============================================================================
+' ModVersion - version REELLEMENT chargee dans le VBE.
+'==============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+Private Function UiTitle() As String
+    UiTitle = T("D~edoublonner le dossier", "Remove duplicate emails")
+End Function
+
+'==============================================================================
+' DeduplicateFolder - commande : dossier affiche dans la fenetre active.
+'==============================================================================
+Public Sub DeduplicateFolder()
+    Dim xpl As Object, fld As Object
+    On Error Resume Next
+    Set xpl = Application.ActiveExplorer
+    If Not xpl Is Nothing Then Set fld = xpl.CurrentFolder
+    On Error GoTo 0
+    If fld Is Nothing Then
+        modUi.Fail T("Aucun dossier affich~e. Affiche le dossier ~a d~edoublonner, puis relance.", _
+                     "No folder is displayed. Show the folder to clean up, then run again."), UiTitle()
+        Exit Sub
+    End If
+    DedupeFolder fld
+End Sub
+
+'==============================================================================
+' DedupeFolder - dedoublonne les mails du dossier fld (sous-dossiers non
+' compris). Retour : nombre de doublons supprimes ; 0 = aucun doublon ou
+' liste seulement ; -1 = refus, annulation ou erreur.
+'==============================================================================
+Public Function DedupeFolder(ByVal fld As Object) As Long
+    Dim errNo As Long, errDesc As String, heavyOn As Boolean
+    Dim refusal As String, fldName As String, prompt As String
+    Dim choice As VbMsgBoxResult
+    Dim okCount As Long, errCount As Long, setAside As Long
+    Dim compared As Long, skipped As Long, startMs As Double, scanned As Boolean
+    Dim leftCount As Long                     ' v1.1 : non traites (arret demande)
+
+    DedupeFolder = -1
+    If fld Is Nothing Then Exit Function
+    If mBusy Then
+        modUi.Inform T("Un d~edoublonnage est d~ej~a en cours.", _
+                       "A duplicate removal is already running."), UiTitle()
+        Exit Function
+    End If
+    On Error GoTo ErrH
+
+    ' --- 1) Garde-fous ------------------------------------------------------
+    refusal = RefusalReason(fld)
+    If Len(refusal) > 0 Then
+        modUi.Fail refusal, UiTitle()
+        Exit Function
+    End If
+    fldName = SafeName(fld)
+
+    ' --- 2) Analyse (lecture seule) -----------------------------------------
+    mBusy = True
+    startMs = modCommon.TickMs()
+    If ItemCountOf(fld) > BIG_FOLDER Then
+        modUi.Toast T("Recherche des doublons en cours...", "Looking for duplicates..."), uiInfo
+    End If
+    ' Les DoEvents de l'analyse ne laissent pas partir un traitement differe.
+    modDefer.BeginHeavy
+    heavyOn = True
+    scanned = ScanFolder(fld)
+    modDefer.EndHeavy
+    heavyOn = False
+    If Not scanned Then
+        modUi.Fail T("Impossible de lire le contenu du dossier. Rien n'a ~et~e supprim~e.", _
+                     "Cannot read the folder contents. Nothing was deleted."), UiTitle()
+        GoTo CleanExit
+    End If
+    modDebugLog.DInfo MOD_NAME, "Analyse '" & fldName & "' : " & mMails & " mail(s), " & _
+        mDupCount & " doublon(s) pour " & mDupGroups & " mail(s), " & mOthers & _
+        " autre(s) element(s), " & mNoKey & " non comparable(s), " & _
+        Format$(modCommon.ElapsedMs(startMs), "0") & " ms"
+
+    ' --- 3) Aucun doublon ---------------------------------------------------
+    compared = mMails - mNoKey
+    If mDupCount = 0 Then
+        modUi.Toast T("Aucun doublon dans ", "No duplicate in ") & fldName & " (" & compared & _
+                    T(" mail(s) compar~e(s)).", " email(s) compared)."), uiInfo
+        DedupeFolder = 0
+        GoTo CleanExit
+    End If
+
+    ' --- 4) Bilan et choix --------------------------------------------------
+    skipped = mOthers + mNoKey
+    prompt = T("Dossier : ", "Folder: ") & ShownPath(fld) & vbCrLf & _
+             compared & T(" mail(s) compar~e(s) : ", " email(s) compared: ") & mDupCount & _
+             T(" doublon(s), pour ", " duplicate(s), for ") & mDupGroups & _
+             T(" mail(s) pr~esent(s) en plusieurs exemplaires.", " email(s) present several times.")
+    If skipped > 0 Then
+        prompt = prompt & vbCrLf & skipped & _
+                 T(" ~el~ement(s) non compar~e(s) (invitations, accus~es, brouillons).", _
+                   " item(s) not compared (invitations, receipts, drafts).")
+    End If
+    ' v1.1 (a) : duree annoncee des que la suppression depasse la minute.
+    If mDupCount * CDbl(DELETE_MS_EST) > 60000# Then
+        prompt = prompt & vbCrLf & T("Dur~ee estim~ee : ", "Estimated time: ") & MinutesText(mDupCount) & _
+                 T(", pendant laquelle Outlook r~epond mal ; possibilit~e d'arr~xter toutes les 3 minutes.", _
+                   ", during which Outlook responds slowly; you can stop every 3 minutes.")
+    End If
+    prompt = prompt & vbCrLf & vbCrLf & _
+             T("Supprimer : les doublons vont dans ~El~ements supprim~es ; un exemplaire de chaque mail reste dans le dossier.", _
+               "Delete: the duplicates go to Deleted Items; one copy of each email stays in the folder.") & vbCrLf & _
+             T("Voir la liste : ouvre la liste dans le Bloc-notes et s'arr~xte l~a, rien n'est supprim~e.", _
+               "Show list: opens the list in Notepad and stops there, nothing is deleted.")
+    ' Entree et Echap = Annuler (3e bouton).
+    choice = modMsgBoxCustom.Confirm3(prompt, UiTitle(), T("&Supprimer", "&Delete"), _
+                                      T("&Voir la liste", "&Show list"), T("A&nnuler", "&Cancel"), _
+                                      vbExclamation + vbDefaultButton3)
+    If choice = vbNo Then
+        ShowList fld
+        DedupeFolder = 0
+        GoTo CleanExit
+    End If
+    If choice <> vbYes Then
+        modDebugLog.DInfo MOD_NAME, "Dedoublonnage '" & fldName & "' annule par l'utilisateur"
+        GoTo CleanExit
+    End If
+
+    ' --- 5) Suppression -----------------------------------------------------
+    If mDupCount > BIG_DELETE Then
+        modUi.Toast T("Suppression des doublons en cours...", "Deleting the duplicates..."), uiInfo
+    End If
+    startMs = modCommon.TickMs()
+    modDefer.BeginHeavy
+    heavyOn = True
+    DeleteDuplicates fld, okCount, errCount, setAside, leftCount
+    modDefer.EndHeavy
+    heavyOn = False
+    modDebugLog.DInfo MOD_NAME, "Dedoublonnage '" & fldName & "' : " & okCount & " supprime(s), " & _
+        errCount & " en erreur, " & setAside & " laisse(s) (exemplaire a garder introuvable), " & _
+        leftCount & " non traite(s) (arret demande), " & _
+        Format$(modCommon.ElapsedMs(startMs), "0") & " ms"
+    DedupeFolder = okCount
+
+    If leftCount > 0 Then
+        ' v1.1 : arret demande en cours de route.
+        modUi.Inform okCount & T(" doublon(s) supprim~e(s), ", " duplicate(s) deleted, ") & leftCount & _
+                     T(" restant(s).", " remaining.") & vbCrLf & _
+                     T("Relance la commande sur ce dossier pour continuer.", _
+                       "Run the command again on this folder to continue."), UiTitle()
+    ElseIf errCount = 0 And setAside = 0 Then
+        modUi.Toast okCount & T(" doublon(s) supprim~e(s) dans ", " duplicate(s) deleted in ") & fldName & _
+                    T(" (r~ecup~erables dans ~El~ements supprim~es).", " (recoverable from Deleted Items)."), uiSuccess
+    Else
+        modUi.Fail okCount & T(" doublon(s) supprim~e(s), ", " duplicate(s) deleted, ") & (errCount + setAside) & _
+                   T(" laiss~e(s) en place (d~etail dans le journal).", " left in place (details in the log)."), UiTitle()
+    End If
+
+CleanExit:
+    ReleaseState
+    mBusy = False
+    Exit Function
+
+ErrH:
+    errNo = Err.Number
+    errDesc = Err.Description
+    On Error Resume Next
+    If heavyOn Then modDefer.EndHeavy
+    ReleaseState
+    mBusy = False
+    modDebugLog.DError MOD_NAME, "DedupeFolder err " & errNo & " - " & errDesc
+    modUi.Fail T("Erreur : ", "Error: ") & errNo & " - " & errDesc, UiTitle()
+End Function
+
+'==============================================================================
+' DedupeKey - cle "meme mail". Deux mails de meme cle sont des doublons ;
+' "" = mail non comparable (jamais un doublon).
+'   msgId      : identifiant Internet du message ("" si absent).
+'   sentOn     : date d'envoi (0 ou hors 1990-4000 = jamais envoye).
+'   attachFlag : "1" / "0" selon la presence de pieces jointes ("" si inconnue).
+' Avec identifiant : identifiant + date d'envoi a la seconde (si connue) +
+' pieces jointes. Sans identifiant : date d'envoi a la seconde + expediteur +
+' objet + destinataires + pieces jointes, et seulement si le mail a ete
+' envoye et si expediteur ou objet est renseigne.
+'==============================================================================
+Public Function DedupeKey(ByVal msgId As String, ByVal sender As String, ByVal sentOn As Date, _
+                          ByVal subject As String, ByVal displayTo As String, _
+                          ByVal attachFlag As String) As String
+    Dim stamp As String
+    If ValidDate(sentOn) Then stamp = SecondStamp(sentOn)
+    msgId = LCase$(Trim$(msgId))
+    If Len(msgId) > 0 Then
+        DedupeKey = "M" & KEY_SEP & msgId & KEY_SEP & stamp & KEY_SEP & attachFlag
+        Exit Function
+    End If
+    If Len(stamp) = 0 Then Exit Function
+    sender = LCase$(Trim$(sender))
+    subject = LCase$(Trim$(subject))
+    If Len(sender) = 0 And Len(subject) = 0 Then Exit Function
+    DedupeKey = "F" & KEY_SEP & stamp & KEY_SEP & sender & KEY_SEP & subject & KEY_SEP & _
+                LCase$(Trim$(displayTo)) & KEY_SEP & attachFlag
+End Function
+
+'==============================================================================
+' === GARDE-FOUS ==============================================================
+'==============================================================================
+
+' Motif de refus (texte a afficher), ou "" si le dossier peut etre traite.
+Private Function RefusalReason(ByVal fld As Object) As String
+    If Not IsMailFolder(fld) Then
+        RefusalReason = T("Ce dossier ne contient pas de mails (calendrier, contacts...). Rien n'a ~et~e fait.", _
+                          "This is not a mail folder (calendar, contacts...). Nothing was done.")
+    ElseIf IsSearchFolder(fld) Then
+        RefusalReason = T("C'est un dossier de recherche : il montre des mails rang~es dans d'autres dossiers." & vbCrLf & _
+                          "Affiche le vrai dossier, puis relance.", _
+                          "This is a search folder: it shows emails stored in other folders." & vbCrLf & _
+                          "Show the real folder, then run again.")
+    ElseIf modContactCommon.IsInDeletedItems(fld) Then
+        RefusalReason = T("Ce dossier est dans ~El~ements supprim~es : une suppression y serait d~efinitive. Rien n'a ~et~e fait.", _
+                          "This folder is inside Deleted Items: deleting there would be permanent. Nothing was done.")
+    End If
+End Function
+
+Private Function IsMailFolder(ByVal fld As Object) As Boolean
+    On Error Resume Next
+    Dim itemType As Long
+    itemType = -1
+    itemType = fld.DefaultItemType
+    IsMailFolder = (itemType = OL_MAIL_ITEM)
+End Function
+
+' Dossier de recherche ("Courrier non lu"...) : False si le type est illisible.
+Private Function IsSearchFolder(ByVal fld As Object) As Boolean
+    On Error Resume Next
+    Dim folderType As Variant
+    folderType = fld.PropertyAccessor.GetProperty(PR_FOLDER_TYPE)
+    If Err.Number = 0 Then IsSearchFolder = (VLng(folderType) = FOLDER_TYPE_SEARCH)
+    Err.Clear
+End Function
+
+'==============================================================================
+' === ANALYSE (lecture seule) =================================================
+'==============================================================================
+
+' Lit le dossier en mode liste et remplit l'etat de la passe. False si le
+' dossier est illisible ou si une colonne indispensable est refusee.
+Private Function ScanFolder(ByVal fld As Object) As Boolean
+    Dim tbl As Object, rw As Object, v As Variant
+    Dim nextIdx As Long, n As Long
+    On Error GoTo Fail
+
+    ResetState
+    Set tbl = fld.GetTable()
+    If tbl Is Nothing Then GoTo Fail
+    tbl.Columns.RemoveAll
+    nextIdx = 0
+    mColEid = AddCol(tbl, "EntryID", nextIdx)
+    mColClass = AddCol(tbl, "MessageClass", nextIdx)
+    mColSubject = AddCol(tbl, "Subject", nextIdx)
+    mColSent = AddCol(tbl, "SentOn", nextIdx)
+    mColReceived = AddCol(tbl, "ReceivedTime", nextIdx)
+    mColSender = AddCol(tbl, "SenderName", nextIdx)
+    mColMsgId = AddCol(tbl, PR_INTERNET_MESSAGE_ID, nextIdx)
+    mColTo = AddCol(tbl, PR_DISPLAY_TO, nextIdx)
+    mColAttach = AddCol(tbl, PR_HASATTACH, nextIdx)
+    mColCategories = AddCol(tbl, "Categories", nextIdx)
+    mColFlag = AddCol(tbl, PR_FLAG_STATUS, nextIdx)
+    ' Colonnes indispensables : sans elles, la regle "meme mail" serait plus
+    ' large que prevu. Rien n'est alors compare.
+    If mColEid < 0 Or mColClass < 0 Or mColSent < 0 Or mColAttach < 0 Then
+        modDebugLog.DError MOD_NAME, "ScanFolder : colonne indispensable refusee " & _
+            "(identifiant de l'element, classe, date d'envoi ou pieces jointes)"
+        Exit Function
+    End If
+    mFallbackOk = (mColSubject >= 0 And mColSender >= 0 And mColTo >= 0)
+    If mColMsgId < 0 And Not mFallbackOk Then
+        modDebugLog.DError MOD_NAME, "ScanFolder : identifiant Internet refuse et regle de repli impossible"
+        Exit Function
+    End If
+
+    Do Until tbl.EndOfTable
+        Set rw = Nothing
+        Set rw = tbl.GetNextRow()
+        If rw Is Nothing Then Exit Do
+        v = Empty
+        v = rw.GetValues()
+        If IsArray(v) Then ProcessRow v
+        n = n + 1
+        If (n Mod 500) = 0 Then DoEvents
+        If n >= MAX_ROWS Then
+            modDebugLog.DError MOD_NAME, "ScanFolder : arret a " & n & " lignes (garde-fou)"
+            Exit Do
+        End If
+    Loop
+    ScanFolder = True
+    Exit Function
+Fail:
+    modDebugLog.DError MOD_NAME, "ScanFolder err " & Err.Number & " - " & Err.Description
+    ScanFolder = False
+End Function
+
+' Ajoute une colonne a la table. Retour : sa position (base 0) dans les
+' lignes, ou -1 si la boite la refuse.
+Private Function AddCol(ByVal tbl As Object, ByVal colName As String, ByRef nextIdx As Long) As Long
+    On Error Resume Next
+    Err.Clear
+    tbl.Columns.Add colName
+    If Err.Number = 0 Then
+        AddCol = nextIdx
+        nextIdx = nextIdx + 1
+    Else
+        AddCol = -1
+        modDebugLog.DInfo MOD_NAME, "Colonne refusee (" & Err.Number & ") : " & colName
+        Err.Clear
+    End If
+End Function
+
+' Une ligne de table : si c'est un mail comparable, il rejoint le groupe de
+' sa cle (cree au besoin) et devient l'exemplaire garde s'il est preferable.
+Private Sub ProcessRow(ByRef v As Variant)
+    Dim b As Long, eid As String, msgId As String, k As String
+    Dim received As Date, sent As Date
+    Dim i As Long, g As Long
+
+    b = LBound(v)
+    If Left$(LCase$(ColStr(v, b, mColClass)), Len(MAIL_CLASS)) <> MAIL_CLASS Then
+        mOthers = mOthers + 1
+        Exit Sub
+    End If
+    eid = ColStr(v, b, mColEid)
+    If Len(eid) = 0 Then
+        mOthers = mOthers + 1
+        Exit Sub
+    End If
+    mMails = mMails + 1
+
+    sent = ColDate(v, b, mColSent)
+    msgId = Trim$(ColStr(v, b, mColMsgId))
+    If Len(msgId) > 0 Or mFallbackOk Then
+        k = DedupeKey(msgId, ColStr(v, b, mColSender), sent, _
+                      ColStr(v, b, mColSubject), ColStr(v, b, mColTo), AttachFlagOf(v, b))
+    End If
+    If Len(k) = 0 Then
+        mNoKey = mNoKey + 1
+        Exit Sub
+    End If
+
+    received = ColDate(v, b, mColReceived)
+    If Not ValidDate(received) Then received = sent
+    i = AddRow(eid, received, ColStr(v, b, mColSender), ColStr(v, b, mColSubject), ScoreOf(v, b))
+
+    If mKeys.Exists(k) Then
+        g = CLng(mKeys.Item(k))
+        mGrpCount(g) = mGrpCount(g) + 1
+        mNext(i) = mGrpLast(g)
+        mGrpLast(g) = i
+        If BetterKeeper(i, mGrpKeeper(g)) Then mGrpKeeper(g) = i
+        mDupCount = mDupCount + 1
+        If mGrpCount(g) = 2 Then mDupGroups = mDupGroups + 1
+    Else
+        g = AddGroup(i)
+        mKeys.Add k, g
+    End If
+End Sub
+
+' True si le mail i doit rester de preference au mail j (garde jusque-la) :
+' drapeau ou categorie d'abord, puis le plus ancien.
+Private Function BetterKeeper(ByVal i As Long, ByVal j As Long) As Boolean
+    If mScore(i) <> mScore(j) Then
+        BetterKeeper = (mScore(i) > mScore(j))
+        Exit Function
+    End If
+    If Not ValidDate(mWhen(i)) Then Exit Function
+    If Not ValidDate(mWhen(j)) Then
+        BetterKeeper = True
+    Else
+        BetterKeeper = (mWhen(i) < mWhen(j))
+    End If
+End Function
+
+' 1 si le mail porte un drapeau de suivi (en cours ou termine) ou une
+' categorie : c'est l'exemplaire sur lequel l'utilisateur a travaille.
+Private Function ScoreOf(ByRef v As Variant, ByVal b As Long) As Long
+    If mColFlag >= 0 Then
+        If VLng(v(b + mColFlag)) > 0 Then
+            ScoreOf = 1
+            Exit Function
+        End If
+    End If
+    If mColCategories >= 0 Then
+        If HasContent(v(b + mColCategories)) Then ScoreOf = 1
+    End If
+End Function
+
+' "1" / "0" selon la presence de pieces jointes.
+Private Function AttachFlagOf(ByRef v As Variant, ByVal b As Long) As String
+    If mColAttach < 0 Then Exit Function
+    If VBool(v(b + mColAttach)) Then AttachFlagOf = "1" Else AttachFlagOf = "0"
+End Function
+
+' Memorise un mail ; retour : son indice.
+Private Function AddRow(ByVal eid As String, ByVal dt As Date, ByVal sender As String, _
+                        ByVal subject As String, ByVal score As Long) As Long
+    mRowCount = mRowCount + 1
+    If mRowCount > mRowCap Then
+        mRowCap = mRowCap * 2
+        ReDim Preserve mEid(1 To mRowCap)
+        ReDim Preserve mWhen(1 To mRowCap)
+        ReDim Preserve mSender(1 To mRowCap)
+        ReDim Preserve mSubject(1 To mRowCap)
+        ReDim Preserve mScore(1 To mRowCap)
+        ReDim Preserve mNext(1 To mRowCap)
+    End If
+    mEid(mRowCount) = eid
+    mWhen(mRowCount) = dt
+    mSender(mRowCount) = sender
+    mSubject(mRowCount) = subject
+    mScore(mRowCount) = score
+    mNext(mRowCount) = 0
+    AddRow = mRowCount
+End Function
+
+' Ouvre un groupe pour le mail i (premier exemplaire) ; retour : son numero.
+Private Function AddGroup(ByVal i As Long) As Long
+    mGroupCount = mGroupCount + 1
+    If mGroupCount > mGroupCap Then
+        mGroupCap = mGroupCap * 2
+        ReDim Preserve mGrpKeeper(1 To mGroupCap)
+        ReDim Preserve mGrpCount(1 To mGroupCap)
+        ReDim Preserve mGrpLast(1 To mGroupCap)
+    End If
+    mGrpKeeper(mGroupCount) = i
+    mGrpCount(mGroupCount) = 1
+    mGrpLast(mGroupCount) = i
+    AddGroup = mGroupCount
+End Function
+
+Private Sub ResetState()
+    Set mKeys = CreateObject("Scripting.Dictionary")
+    mRowCount = 0
+    mRowCap = ROW_CAP_START
+    ReDim mEid(1 To mRowCap)
+    ReDim mWhen(1 To mRowCap)
+    ReDim mSender(1 To mRowCap)
+    ReDim mSubject(1 To mRowCap)
+    ReDim mScore(1 To mRowCap)
+    ReDim mNext(1 To mRowCap)
+    mGroupCount = 0
+    mGroupCap = ROW_CAP_START
+    ReDim mGrpKeeper(1 To mGroupCap)
+    ReDim mGrpCount(1 To mGroupCap)
+    ReDim mGrpLast(1 To mGroupCap)
+    mFallbackOk = False
+    mMails = 0
+    mOthers = 0
+    mNoKey = 0
+    mDupCount = 0
+    mDupGroups = 0
+End Sub
+
+' Libere la memoire de la passe (les compteurs restent lisibles).
+Private Sub ReleaseState()
+    On Error Resume Next
+    Set mKeys = Nothing
+    Erase mEid
+    Erase mWhen
+    Erase mSender
+    Erase mSubject
+    Erase mScore
+    Erase mNext
+    Erase mGrpKeeper
+    Erase mGrpCount
+    Erase mGrpLast
+    mRowCount = 0
+    mRowCap = 0
+    mGroupCount = 0
+    mGroupCap = 0
+End Sub
+
+'==============================================================================
+' === SUPPRESSION =============================================================
+'==============================================================================
+
+' Supprime les doublons de chaque groupe (vers "Elements supprimes").
+'   okCount  : doublons supprimes.
+'   errCount : doublons illisibles ou refuses.
+'   setAside : doublons laisses parce que l'exemplaire a garder n'est plus
+'              dans le dossier (deplace ou supprime depuis l'analyse).
+'   leftCount : doublons non traites, l'utilisateur ayant demande l'arret
+'              (v1.1). Toujours entre deux suppressions, jamais au milieu.
+Private Sub DeleteDuplicates(ByVal fld As Object, ByRef okCount As Long, _
+                             ByRef errCount As Long, ByRef setAside As Long, _
+                             ByRef leftCount As Long)
+    Dim ns As Object, sid As String, folderEid As String
+    Dim itm As Object
+    Dim g As Long, i As Long, keeper As Long, n As Long
+    Dim sliceStart As Double
+
+    sliceStart = modCommon.TickMs()
+    leftCount = 0
+    Set ns = Application.Session
+    sid = CStr(fld.StoreID)
+    folderEid = CStr(fld.EntryID)
+
+    For g = 1 To mGroupCount
+        If mGrpCount(g) > 1 Then
+            keeper = mGrpKeeper(g)
+            Set itm = ItemInFolder(ns, mEid(keeper), sid, folderEid)
+            If itm Is Nothing Then
+                setAside = setAside + (mGrpCount(g) - 1)
+                modDebugLog.DError MOD_NAME, "Groupe " & g & " : exemplaire a garder introuvable, " & _
+                    (mGrpCount(g) - 1) & " doublon(s) laisse(s)"
+            Else
+                Set itm = Nothing
+                i = mGrpLast(g)
+                Do While i > 0
+                    If i <> keeper Then
+                        n = n + 1
+                        If DeleteOne(ns, mEid(i), sid, folderEid) Then
+                            okCount = okCount + 1
+                        Else
+                            errCount = errCount + 1
+                        End If
+                        If (n Mod YIELD_EVERY) = 0 Then DoEvents
+                        ' v1.1 (b) : une question par tranche.
+                        If modCommon.ElapsedMs(sliceStart) > SLICE_MS And n + setAside < mDupCount Then
+                            If Not AskToContinue(okCount, mDupCount - n - setAside) Then
+                                leftCount = mDupCount - n - setAside
+                                Exit Sub
+                            End If
+                            sliceStart = modCommon.TickMs()
+                        End If
+                    End If
+                    i = mNext(i)
+                Loop
+            End If
+        End If
+    Next g
+End Sub
+
+' v1.1 : continuer la suppression ? Oui d'office apres ASK_TIMEOUT_MS (le
+' compte a rebours est suspendu si Outlook n'est pas au premier plan).
+Private Function AskToContinue(ByVal doneCount As Long, ByVal remaining As Long) As Boolean
+    AskToContinue = (modMsgBoxCustom.MsgBoxC( _
+        doneCount & T(" doublon(s) supprim~e(s), ", " duplicate(s) deleted, ") & remaining & _
+        T(" restant(s) : encore ", " remaining: another ") & MinutesText(remaining) & ".", _
+        vbYesNo + vbQuestion, UiTitle(), T("&Continuer", "&Continue"), _
+        T("&Arr~xter l~a", "&Stop here"), "", ASK_TIMEOUT_MS, 1) = vbYes)
+End Function
+
+' Duree estimee de n suppressions, en minutes entieres (au moins 1).
+Private Function MinutesText(ByVal n As Long) As String
+    Dim mn As Long
+    mn = CLng(n * CDbl(DELETE_MS_EST) / 60000#)
+    If mn < 1 Then mn = 1
+    MinutesText = T("environ ", "about ") & mn & T(" min", " min")
+End Function
+
+' Supprime un element, s'il est toujours dans le dossier. True si supprime.
+Private Function DeleteOne(ByVal ns As Object, ByVal eid As String, ByVal sid As String, _
+                           ByVal folderEid As String) As Boolean
+    Dim itm As Object, errNo As Long
+    Set itm = ItemInFolder(ns, eid, sid, folderEid)
+    If itm Is Nothing Then
+        modDebugLog.DError MOD_NAME, "Doublon introuvable dans le dossier : laisse"
+        Exit Function
+    End If
+    On Error Resume Next
+    itm.Delete
+    errNo = Err.Number
+    If errNo = 0 Then
+        DeleteOne = True
+    Else
+        modDebugLog.DError MOD_NAME, "Delete err " & errNo & " - " & Err.Description
+    End If
+    Err.Clear
+End Function
+
+' L'element d'identifiant eid, s'il existe encore ET se trouve toujours dans
+' le dossier d'identifiant folderEid ; Nothing sinon.
+Private Function ItemInFolder(ByVal ns As Object, ByVal eid As String, ByVal sid As String, _
+                              ByVal folderEid As String) As Object
+    Dim itm As Object, parentEid As String, sameFolder As Boolean
+    On Error Resume Next
+    Set itm = ns.GetItemFromID(eid, sid)
+    If Err.Number <> 0 Or itm Is Nothing Then
+        Err.Clear
+        Exit Function
+    End If
+    parentEid = CStr(itm.Parent.EntryID)
+    If Err.Number <> 0 Or Len(parentEid) = 0 Then
+        Err.Clear
+        Exit Function
+    End If
+    sameFolder = ns.CompareEntryIDs(parentEid, folderEid)
+    If Err.Number <> 0 Then
+        Err.Clear
+        sameFolder = (StrComp(parentEid, folderEid, vbTextCompare) = 0)
+    End If
+    If sameFolder Then Set ItemInFolder = itm
+End Function
+
+'==============================================================================
+' === LISTE (Bloc-notes) ======================================================
+'==============================================================================
+
+' Ecrit la liste des doublons (mail garde + doublons, groupe par groupe) dans
+' Sorties\FolderDedupe-list.txt et l'ouvre dans le Bloc-notes. Rien n'est
+' supprime.
+Private Sub ShowList(ByVal fld As Object)
+    Dim lines() As String, n As Long
+    Dim g As Long, i As Long, keeper As Long, groupNo As Long
+    Dim listPath As String
+
+    ReDim lines(0 To mDupCount + 3 * mDupGroups + 8)
+    lines(0) = T("D~edoublonnage - ", "Duplicate removal - ") & ShownPath(fld)
+    lines(1) = T("Liste ~etablie le ", "List made on ") & Format$(Now, "yyyy-mm-dd hh:nn") & _
+               T(" - RIEN n'a ~et~e supprim~e.", " - NOTHING has been deleted.")
+    lines(2) = (mMails - mNoKey) & T(" mail(s) compar~e(s), ", " email(s) compared, ") & mDupCount & _
+               T(" doublon(s) pour ", " duplicate(s) for ") & mDupGroups & _
+               T(" mail(s) pr~esent(s) en plusieurs exemplaires.", " email(s) present several times.")
+    lines(3) = T("Pour chaque mail : l'exemplaire GARD~E, puis ceux qui seraient supprim~es.", _
+                 "For each email: the copy KEPT, then the ones that would be deleted.")
+    n = 4
+    For g = 1 To mGroupCount
+        If mGrpCount(g) > 1 Then
+            groupNo = groupNo + 1
+            keeper = mGrpKeeper(g)
+            lines(n) = ""
+            lines(n + 1) = "[" & groupNo & "] " & mGrpCount(g) & T(" exemplaires", " copies")
+            lines(n + 2) = ListLine(T("GARD~E ", "KEPT  "), keeper)
+            n = n + 3
+            i = mGrpLast(g)
+            Do While i > 0
+                If i <> keeper Then
+                    lines(n) = ListLine(T("doublon", "dup   "), i)
+                    n = n + 1
+                End If
+                i = mNext(i)
+            Loop
+        End If
+    Next g
+    ReDim Preserve lines(0 To n - 1)
+
+    listPath = modConfig.MacroVBADir() & "\" & LIST_FILE
+    If modContactCommon.WriteUtf8(listPath, Join(lines, vbCrLf)) Then
+        modDebugLog.DInfo MOD_NAME, "Liste des doublons ecrite : " & LIST_FILE
+        Shell "notepad.exe """ & listPath & """", vbNormalFocus
+    Else
+        modUi.Fail T("Impossible d'~ecrire la liste (d~etail dans le journal).", _
+                     "Cannot write the list (details in the log)."), UiTitle()
+    End If
+End Sub
+
+Private Function ListLine(ByVal prefix As String, ByVal i As Long) As String
+    Dim stamp As String
+    If ValidDate(mWhen(i)) Then
+        stamp = Format$(mWhen(i), "yyyy-mm-dd hh:nn")
+    Else
+        stamp = "????-??-?? ??:??"
+    End If
+    ListLine = "   " & prefix & "  " & stamp & "  " & mSender(i) & "  |  " & mSubject(i)
+End Function
+
+'==============================================================================
+' === OUTILS ==================================================================
+'==============================================================================
+
+Private Function SafeName(ByVal fld As Object) As String
+    On Error Resume Next
+    SafeName = CStr(fld.Name)
+End Function
+
+' Chemin du dossier pour l'affichage : sans les "\\" de tete, "/" retabli
+' (Outlook l'ecrit %2F), coupe par la gauche s'il est trop long.
+Private Function ShownPath(ByVal fld As Object) As String
+    On Error Resume Next
+    Dim p As String
+    p = CStr(fld.FolderPath)
+    If Len(p) = 0 Then p = CStr(fld.Name)
+    If Left$(p, 2) = "\\" Then p = Mid$(p, 3)
+    p = Replace(p, "%2F", "/")
+    If Len(p) > PATH_SHOWN_MAX Then p = "..." & Right$(p, PATH_SHOWN_MAX)
+    ShownPath = p
+End Function
+
+Private Function ItemCountOf(ByVal fld As Object) As Long
+    On Error Resume Next
+    ItemCountOf = fld.Items.Count
+End Function
+
+' Date reelle (les "sans date" d'Outlook valent 0 ou l'an 4501).
+Private Function ValidDate(ByVal d As Date) As Boolean
+    ValidDate = (d >= #1/1/1990# And d < #1/1/4000#)
+End Function
+
+' Date a la seconde, sans passer par un format regional : "jour.seconde".
+' La fraction de seconde est ignoree (la copie envoyee d'un mail peut en
+' porter une, pas la copie recue) ; le millieme ajoute absorbe l'arrondi
+' d'une seconde entiere stockee en nombre a virgule.
+Private Function SecondStamp(ByVal d As Date) As String
+    Dim dayPart As Double, secPart As Long
+    dayPart = Int(CDbl(d))
+    secPart = CLng(Int((CDbl(d) - dayPart) * 86400# + 0.001))
+    If secPart >= 86400 Then
+        dayPart = dayPart + 1
+        secPart = 0
+    End If
+    SecondStamp = CStr(CLng(dayPart)) & "." & CStr(secPart)
+End Function
+
+' Valeur texte de la colonne idx d'une ligne ("" si colonne absente).
+Private Function ColStr(ByRef v As Variant, ByVal b As Long, ByVal idx As Long) As String
+    If idx < 0 Then Exit Function
+    ColStr = VStr(v(b + idx))
+End Function
+
+' Date de la colonne idx d'une ligne (0 si colonne absente ou illisible).
+Private Function ColDate(ByRef v As Variant, ByVal b As Long, ByVal idx As Long) As Date
+    If idx < 0 Then Exit Function
+    ColDate = VDate(v(b + idx))
+End Function
+
+Private Function VStr(ByVal x As Variant) As String
+    On Error Resume Next
+    If IsNull(x) Or IsEmpty(x) Or IsArray(x) Then Exit Function
+    VStr = CStr(x)
+End Function
+
+Private Function VDate(ByVal x As Variant) As Date
+    On Error Resume Next
+    If IsDate(x) Then VDate = CDate(x)
+End Function
+
+Private Function VLng(ByVal x As Variant) As Long
+    On Error Resume Next
+    If IsNull(x) Or IsEmpty(x) Or IsArray(x) Then Exit Function
+    If IsNumeric(x) Then VLng = CLng(x)
+End Function
+
+Private Function VBool(ByVal x As Variant) As Boolean
+    On Error Resume Next
+    If IsNull(x) Or IsEmpty(x) Or IsArray(x) Then Exit Function
+    VBool = CBool(x)
+End Function
+
+' Valeur non vide : texte non blanc, ou tableau avec au moins un element
+' (les categories peuvent arriver sous l'une ou l'autre forme).
+Private Function HasContent(ByVal x As Variant) As Boolean
+    On Error Resume Next
+    If IsNull(x) Or IsEmpty(x) Then Exit Function
+    If IsArray(x) Then
+        HasContent = (UBound(x) >= LBound(x))
+    Else
+        HasContent = (Len(Trim$(CStr(x))) > 0)
+    End If
+End Function

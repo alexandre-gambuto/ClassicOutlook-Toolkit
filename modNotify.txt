@@ -1,0 +1,1383 @@
+Option Explicit
+
+' =====================================================================
+' modNotify v4.8
+' v4.8 (2026-12-23) : NOTIFICATIONS QUI NE PRENNENT PLUS LA MAIN.
+'   (a) Avant : Windows donnait le clavier a la fenetre du toast des son
+'       apparition ; les lettres tapees pendant 3 secondes etaient perdues.
+'       Maintenant le toast est lance "sans activer", puis place au-dessus
+'       des fenetres d'Outlook sans etre active (SetWindowPos). S'il a quand
+'       meme pris la main, elle est rendue a la fenetre d'avant.
+'       Outlook en arriere-plan : rien ne change (Windows empeche deja le toast
+'       de prendre la main, il reste derriere l'application active). Cle
+'       facultative ToastOverApps=1 de config.ini : le toast s'affiche alors
+'       aussi par-dessus les autres applications, sauf plein ecran. Coupee par
+'       defaut : il se verrait pendant un partage d'ecran.
+'   (b) Pour les toasts qui arrivent d'eux-memes (reponse rangee, nouveau
+'       mail, proposition de suivi...), Outlook demande en plus a Windows de
+'       refuser tout changement de fenetre active pendant le lancement
+'       (LockSetForegroundWindow, 1 s en general, 3 s au plus). Pas pour ceux
+'       qui repondent a une commande : elle peut ouvrir Excel ou le
+'       navigateur, qui doivent pouvoir passer devant.
+'   (c) CONTROLE AUTOMATIQUE : chaque toast est cherche a l'ecran. Trois fois
+'       de suite introuvable ou impossible a placer au-dessus : retour a
+'       l'ancien affichage, avec une ligne au journal (registre
+'       Toolkit\Notify\Quiet = 0). Commande ToastFocusTest : essai guide de
+'       20 secondes, avec le resultat a l'ecran.
+'   (d) NotifyAction : toast avec un BOUTON. Le clic change le titre de la
+'       fenetre du toast, qu'Outlook relit 4 fois par seconde : aucun fichier,
+'       aucun acces d'un programme externe a Outlook.
+'   (e) Deux toasts en meme temps s'empilent au lieu de se recouvrir ; un clic
+'       sur un toast le ferme.
+'   (f) Pas de minuterie ajoutee pendant une modification du code
+'       (modDefer.IsFrozen) : ancien affichage tant que l'editeur VBA est
+'       ouvert.
+'   Dependance : modDefer v1.21 (cles "ToastWatch" et "ToastTest", InTask,
+'   IsFrozen).
+' v4.7 (2026-12-23) : TEXTES COUPES. Un toast sans taille imposee par
+'   l'appelant s'ajuste a son texte : il s'elargit (340 a 460 px), les
+'   lignes trop longues passent a la ligne au lieu de finir par "...", la
+'   hauteur suit, et un texte long reste affiche plus longtemps (3 s de
+'   base, jusqu'a 12 s). Avant : 340 x 72 px et 3 s quel que soit le texte,
+'   soit deux lignes d'environ 42 caracteres ; un toast sur trois etait
+'   coupe, dont ceux qui donnent le nom de la macro a lancer. Un texte
+'   court garde exactement la taille et la duree d'avant ; un toast dont
+'   l'appelant fixe la taille (alertes nouveau mail) est inchange.
+' v4.6 (2026-11-16) : audit 11/2026 - F2-09, F1-11, F10-13 :
+'   (a) le fichier d'un toast n'est plus efface avant que mshta l'ait lu :
+'   seuls les fichiers de CETTE session dont le toast est ferme depuis plus
+'   d'une minute sont supprimes (avant : tous les notify_*.hta a chaque
+'   toast ; deux toasts dans la meme seconde pouvaient perdre le premier) ;
+'   (b) le script du toast est en JavaScript (moteur toujours present dans
+'   mshta) au lieu de VBScript, que Windows retire progressivement : sans
+'   lui, le toast ne se placait plus et ne se fermait plus ;
+'   (c) IsRectVisibleOnScreen : une position de fenetre tombe-t-elle sur un
+'   ecran branche ? (fenetre calendrier, F1-11) ;
+'   (d) "Toast affiche" passe au niveau DEBUG (3 300 lignes en 3 mois).
+' Purpose (EN): non-blocking, auto-closing toast notification via an external
+'   mshta.exe process (chosen after every native non-modal channel failed in
+'   the target environment). Colors and duration come from config.ini.
+'
+' Notification toast non bloquante, auto-fermee, via mshta.exe externe.
+'
+' POURQUOI mshta : tous les canaux non-modaux natifs ont ete elimines
+' par sonde dans l'environnement cible (tenant M365 restreint, un EDR
+' actif, pas d'admin) :
+'   - Explorer.StatusBar  : pilotable mais trop discret (souvent ignore).
+'   - WinRT toast          : erreur 429 (VBA n'active pas WinRT).
+'   - WScript.Shell.Popup  : le timeout d'auto-fermeture est neutralise.
+'   - Shell_NotifyIcon     : appel OK mais aucune bulle visible.
+'   - mshta.exe externe     : VALIDE. Processus separe (non bloquant pour
+'                            Outlook), auto-fermeture geree par le HTA
+'                            lui-meme (window.setTimeout), independante du
+'                            timeout Popup. Apparait en bas-droite.
+'
+' PRINCIPE : on ecrit un fichier .hta A NOM UNIQUE dans %TEMP% (v4.6 :
+' efface une minute apres la fermeture du toast, au toast suivant ; les
+' restes d'une session precedente partent au premier toast), puis on
+' le lance via WScript.Shell
+' .Run en mode non bloquant (3e parametre = False). VBA rend la main
+' immediatement. Le HTA s'affiche puis se ferme seul apres g_ToastDurationMs.
+'
+' v4.5 (2026-08-18) : NotifyEx - parametre soundPath (chemin local d'un
+'   .wav). Le son est joue PAR LE HTA (balise <bgsound>, moteur IE de mshta),
+'   donc par le processus mshta.exe et non par Outlook : contourne les cas
+'   ou la sortie audio du processus Outlook est muette (mixeur / routage).
+'   Vide = pas de son (comportement inchange pour tous les appels existants).
+'
+' v4.4 (2026-08-18) : NotifyEx(message, borderColor, durationMs, heightPx,
+'   boldFirstLine) - variante multi-lignes (vbLf -> <br>), duree et hauteur
+'   par appel, premiere ligne en gras optionnelle. Utilisee par
+'   modInboxAlert (alertes nouveau mail par boite). Notify delegue a NotifyEx
+'   avec les valeurs historiques (72 px, ToastDurationMs). Le positionnement
+'   bas-droite tient compte de la hauteur reelle du toast.
+'
+' v4.3 (2026-07-05) : lecture config via getters modConfig (g_Toast* ->
+'   ToastEnabled()/ToastColor*()/ToastDurationMs()/ToastKeptInSent(),
+'   EnsureLoaded-safe). L'appel EnsureLoaded en tete de Notify (v4.2)
+'   devient une ceinture de securite redondante, conserve.
+'
+' v4.2 (2026-07-05) : (a) nom de fichier HTA UNIQUE par toast + purge des
+'   anciens. L'ancien notify.hta fixe pouvait etre reecrit pendant que le
+'   mshta du toast precedent le chargeait (toasts en rafale) -> toast
+'   perdu. (b) modConfig.EnsureLoaded en tete de Notify : les g_Toast*
+'   sont lus en direct ; apres un Ctrl+S VBE ils valaient 0 (toasts muets,
+'   duree nulle) jusqu'au prochain rechargement de config.
+'
+' v4.1 (2026-06-17) : ciblage moniteur fiable pour le toast "reponse rangee".
+'   AVANT : tous les toasts se placent sur le moniteur de GetForegroundWindow.
+'   Or le toast "reponse rangee" part depuis mSentItems_ItemAdd, juste APRES
+'   que la fenetre de reponse s'est fermee : le premier plan est alors
+'   instable (peut etre l'autre fenetre, sur l'autre ecran), d'ou un toast qui
+'   s'affichait sur le mauvais moniteur (visible depuis l'ajout des deux
+'   fenetres a role courrier/calendrier sur deux ecrans). APRES : nouvelle
+'   API publique RememberToastMonitorFromForeground, appelee depuis
+'   Application_ItemSend quand la fenetre d'envoi est ENCORE au premier plan ;
+'   elle epingle ce moniteur pour le PROCHAIN toast uniquement. GetActiveToastPos
+'   l'utilise en priorite puis le consomme. Tous les autres toasts (QuickMove,
+'   etc.) restent inchanges (GetForegroundWindow). Best-effort : si la capture
+'   echoue, repli transparent sur l'ancien comportement.
+'
+' v4 (2026-06-10) : EscapeHtml migre vers modCommon.EscapeHTML (copie
+'   privee supprimee). Dependance ajoutee : modCommon.
+'
+' v3 : MULTI-MONITEUR. Le toast se place en bas-droite du MONITEUR qui
+' heberge la fenetre Outlook active (explorer ou inspector au premier
+' plan), et non plus systematiquement sur l'ecran principal. Cote VBA :
+' MonitorFromWindow + GetMonitorInfo (rcWork, hors barre des taches) sur
+' le HWND Outlook ; les coordonnees absolues du coin bas-droite sont
+' injectees en dur dans le HTA. Si la resolution du moniteur echoue
+' (HWND introuvable), on retombe sur screen.availWidth/Height (ecran
+' principal), comportement v2.
+'
+' v2 : ENCODAGE UTF-8. Le HTA est ecrit via ADODB.Stream en UTF-8 (et non
+' plus FileSystemObject ASCII) + <meta charset=utf-8> dans le HTML, pour
+' que les accents des noms de dossiers ("Reunions", "Operes"...) et des
+' libelles s'affichent correctement. Les libelles passent par A() (helper
+' accents de modConfig), seule source de verite UI accentuee.
+'
+' EMPILEMENT (v4.8) : un toast qui arrive pendant qu'un autre est affiche se
+' place au-dessus de lui.
+'
+' STYLE : fond blanc, bordure gauche epaisse coloree (couleur configurable),
+' texte fonce. Couleurs et duree pilotees par config.ini.
+'
+' API PUBLIQUE :
+'   Notify(message, borderColor)   - notification generique (1 ligne)
+'   NotifyEx(message, borderColor, durationMs, heightPx, boldFirstLine, widthPx, soundPath)
+'                                  - multi-lignes (vbLf), duree/taille au choix,
+'                                    son .wav joue par le HTA (v4.5)
+'   NotifyAction(message, bouton, cle, argument, ...)
+'                                  - toast avec un bouton ; un clic lance la
+'                                    cle modDefer donnee (v4.8)
+'   ToastFocusTest                 - essai guide sur le poste (v4.8)
+'   NotifyFiled(dossier)              - "Filed in: <folder>" (accent colour)
+'   NotifyKeptInSent()              - "Reste dans les Elements envoyes"
+'                                         (pilote par g_ToastKeptInSent ;
+'                                          desactive par defaut)
+'   IsRectVisibleOnScreen(gauche, haut, largeur, hauteur)
+'                                  - position de fenetre sur un ecran
+'                                    branche ? (v4.6, F1-11)
+' =====================================================================
+
+Private Const MOD_NAME As String = "Notify"
+
+' Prefixe des fichiers HTA (v4.2 : nom unique par toast, anciens purges).
+Private Const HTA_PREFIX As String = "notify_"
+Private mHtaSeq As Long
+' v4.6 (F2-09) : HTA ecrits pendant la session. Chaque element est un
+' Array(echeance, chemin) : le fichier peut etre efface quand
+' modCommon.TickMs() depasse l'echeance (fermeture du toast + 1 min).
+Private mHtaFiles As Collection
+Private Const HTA_KEEP_MS As Long = 60000
+Private Const HTA_LIST_MAX As Long = 200
+
+' Dimensions de la fenetre toast (doivent matcher window.resizeTo).
+Private Const TOAST_W As Long = 340
+Private Const TOAST_H As Long = 72
+' Marge depuis le coin bas-droite du work area.
+Private Const TOAST_MARGIN As Long = 16
+' v4.7 : taille automatique. Largeur d'un caractere (Segoe UI 13 px,
+' arrondie vers le haut), bordure + marges interieures (6 + 2 x 18),
+' hauteur d'une ligne, marges haut + bas (2 x 14 + 4).
+Private Const TOAST_W_MAX As Long = 460
+Private Const TOAST_H_MAX As Long = 330
+Private Const TOAST_CHAR_PX As Long = 7
+Private Const TOAST_PAD_W As Long = 42
+Private Const TOAST_LINE_H As Long = 18
+Private Const TOAST_PAD_H As Long = 32
+' v4.7 : duree automatique. Au-dela de ce nombre de caracteres, temps de
+' lecture ajoute par caractere, dans la limite de TOAST_MS_MAX.
+Private Const TOAST_SHORT_CHARS As Long = 60
+Private Const TOAST_MS_PER_CHAR As Long = 45
+Private Const TOAST_MS_MAX As Long = 12000
+
+' --- API Win32 multi-moniteur (late binding impossible -> Declare) ---
+' Pack v3 (D1) : 64-bit seul, branches #Else supprimees (convention projet).
+Private Declare PtrSafe Function GetForegroundWindow Lib "user32" () As LongPtr
+Private Declare PtrSafe Function MonitorFromWindow Lib "user32" ( _
+    ByVal hWnd As LongPtr, ByVal dwFlags As Long) As LongPtr
+Private Declare PtrSafe Function GetMonitorInfo Lib "user32" Alias "GetMonitorInfoA" ( _
+    ByVal hMonitor As LongPtr, ByRef lpmi As MONITORINFO) As Long
+Private Const MOD_VERSION As String = "v4.8 - 2026-12-23"
+
+' Moniteur "epingle" pour le PROCHAIN toast uniquement (v4, 2026-06-17).
+' Arme par RememberToastMonitorFromForeground (appele depuis ItemSend, quand
+' la fenetre d'envoi est encore au premier plan). Le prochain toast s'affiche
+' sur CE moniteur au lieu de GetForegroundWindow (qui, au moment ou le toast
+' "reponse rangee" part, capte un premier plan instable : la fenetre de
+' reponse vient de se fermer). Consomme (remis a 0) apres usage : tous les
+' autres toasts (QuickMove, etc.) restent sur GetForegroundWindow comme avant.
+Private mPinnedMonitor As LongPtr
+' Pack v3 (D4) : le moniteur epingle n'est CONSOMME que par NotifyFiled (le
+' toast "reponse rangee" pour lequel il a ete pose). Avant, le premier toast
+' venu (ex. une alerte nouveau mail) le volait.
+Private mUseFiledMonitor As Boolean
+
+Private Type RECT
+    Left As Long
+    Top As Long
+    Right As Long
+    Bottom As Long
+End Type
+
+Private Type MONITORINFO
+    cbSize As Long
+    rcMonitor As RECT
+    rcWork As RECT
+    dwFlags As Long
+End Type
+
+Private Const MONITOR_DEFAULTTONEAREST As Long = 2
+
+' v4.6 (F1-11) : moniteur qui recoupe un rectangle, ou 0 si aucun
+' (MONITOR_DEFAULTTONULL). API passive : ne touche a aucune fenetre.
+Private Declare PtrSafe Function MonitorFromRect Lib "user32" ( _
+    ByRef lprc As RECT, ByVal dwFlags As Long) As LongPtr
+Private Const MONITOR_DEFAULTTONULL As Long = 0
+' Partie d'une fenetre qui doit rester visible : sa bande de titre (hauteur)
+' sur au moins cette largeur, pour pouvoir la saisir a la souris.
+Private Const VISIBLE_BAND_PX As Long = 40
+Private Const VISIBLE_MIN_W_PX As Long = 100
+
+' --- v4.8 : toast affiche sans prendre la main (cf. en-tete) ---
+' Chaines passees par StrPtr (variantes W : texte Unicode).
+Private Declare PtrSafe Function FindWindowW Lib "user32" ( _
+    ByVal lpClassName As LongPtr, ByVal lpWindowName As LongPtr) As LongPtr
+Private Declare PtrSafe Function GetWindowTextW Lib "user32" ( _
+    ByVal hWnd As LongPtr, ByVal lpString As LongPtr, ByVal cch As Long) As Long
+Private Declare PtrSafe Function IsWindow Lib "user32" (ByVal hWnd As LongPtr) As Long
+Private Declare PtrSafe Function IsWindowVisible Lib "user32" (ByVal hWnd As LongPtr) As Long
+Private Declare PtrSafe Function GetWindowLongPtrW Lib "user32" ( _
+    ByVal hWnd As LongPtr, ByVal nIndex As Long) As LongPtr
+Private Declare PtrSafe Function SetWindowPos Lib "user32" ( _
+    ByVal hWnd As LongPtr, ByVal hWndInsertAfter As LongPtr, _
+    ByVal x As Long, ByVal y As Long, ByVal cx As Long, ByVal cy As Long, _
+    ByVal uFlags As Long) As Long
+Private Declare PtrSafe Function LockSetForegroundWindow Lib "user32" (ByVal uLockCode As Long) As Long
+Private Declare PtrSafe Function SetForegroundWindow Lib "user32" (ByVal hWnd As LongPtr) As Long
+Private Declare PtrSafe Function PostMessageW Lib "user32" ( _
+    ByVal hWnd As LongPtr, ByVal wMsg As Long, _
+    ByVal wParam As LongPtr, ByVal lParam As LongPtr) As Long
+Private Declare PtrSafe Function SHQueryUserNotificationState Lib "shell32" (ByRef pquns As Long) As Long
+
+Private Const HWND_TOPMOST As Long = -1
+Private Const SWP_NOSIZE As Long = &H1
+Private Const SWP_NOMOVE As Long = &H2
+Private Const SWP_NOACTIVATE As Long = &H10
+Private Const SWP_ASYNCWINDOWPOS As Long = &H4000
+Private Const GWL_EXSTYLE As Long = -20
+Private Const WS_EX_TOPMOST As Long = &H8
+Private Const WM_CLOSE As Long = &H10
+Private Const LSFW_LOCK As Long = 1
+Private Const LSFW_UNLOCK As Long = 2
+
+Private Const TITLE_PREFIX As String = "TkToast-"    ' titre unique de chaque toast
+Private Const CLICK_SUFFIX As String = "-OK"          ' ajoute au titre par un clic
+Private Const WATCH_KEY As String = "ToastWatch"      ' cle modDefer
+Private Const WATCH_MS As Long = 250
+Private Const WAIT_WINDOW_MS As Long = 15000          ' fenetre jamais vue au-dela : echec
+Private Const WAIT_MIN_TICKS As Long = 20             ' ... si Outlook a bien cherche tout ce temps
+Private Const LOCK_MAX_MS As Long = 3000              ' verrou leve au plus tard
+Private Const LAUNCH_MS As Long = 1500                ' lancement de mshta (place occupee)
+Private Const RAISE_TRIES As Long = 6
+Private Const QUIET_MAX_FAILS As Long = 3
+Private Const STACK_GAP As Long = 8
+Private Const BUTTON_W As Long = 100
+Private Const REG_APP As String = "Toolkit"
+Private Const REG_NOTIFY As String = "Notify"
+
+' Etapes d'un toast suivi.
+Private Const ST_FREE As Long = 0
+Private Const ST_WAIT As Long = 1      ' lance, fenetre pas encore vue
+Private Const ST_RAISE As Long = 2     ' placement au-dessus demande, a verifier
+Private Const ST_SETTLE As Long = 3    ' place ; dernier controle apres la levee du verrou
+Private Const ST_UP As Long = 4        ' en place
+
+Private Type ToastInfo
+    Stage As Long
+    Title As String
+    hWnd As LongPtr
+    PrevWnd As LongPtr     ' fenetre active avant le toast
+    FromOutlook As Boolean ' ... et c'etait une fenetre d'Outlook
+    StartMs As Double
+    EndMs As Double        ' fermeture prevue
+    Ticks As Long          ' passages de la minuterie avant de le trouver
+    Tries As Long
+    Took As Boolean        ' il avait pris la main (rendue)
+    Quiet As Boolean       ' lance sans prise de main (a controler)
+    ActionKey As String
+    ActionArg As String
+    hMon As LongPtr        ' place occupee (empilement)
+    OffsetPx As Long
+    HeightPx As Long
+End Type
+Private Const TOAST_SLOTS As Long = 8
+Private mT(1 To TOAST_SLOTS) As ToastInfo
+Private mLocked As Boolean
+Private mLockMs As Double
+Private mFails As Long
+Private mTookNoted As Boolean          ' prise de main deja signalee au journal
+Private mLastTitle As String           ' titre du dernier toast lance
+Private mQuietLoaded As Boolean
+Private mQuiet As String               ' "" = jamais controle, "1" = controle, "0" = abandonne
+' Place retenue par GetActiveToastPos pour le toast en cours de creation.
+Private mPlaceMon As LongPtr
+Private mPlaceOffset As Long
+' Essai guide (ToastFocusTest).
+Private mTestTitle As String
+Private mTestShownMs As Double
+Private mTestTook As Boolean
+Private mTestTop As Boolean
+Private mTestHidden As Boolean         ' Outlook n'etait pas l'application active
+
+' ---------------------------------------------------------------------
+' Notify
+' Affiche une notification toast non bloquante.
+'   message        : texte a afficher (sera echappe pour HTML).
+'   borderColor : left-border hex colour (e.g. "#0078D4").
+'                    Si vide -> g_ToastColorFiled par defaut.
+' ---------------------------------------------------------------------
+Public Sub Notify(ByVal message As String, Optional ByVal borderColor As String = "")
+    NotifyEx message, borderColor, 0, 0, False
+End Sub
+
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+' ---------------------------------------------------------------------
+' NotifyEx (v4.4)
+' Variante generale : message multi-lignes (separateur vbLf -> <br>),
+' duree et hauteur par appel, premiere ligne en gras optionnelle.
+'   durationMs    : 0 = ToastDurationMs (config), allongee pour un texte
+'                   long (v4.7)
+'   heightPx      : 0 = hauteur ajustee au texte (v4.7, au moins TOAST_H)
+'   boldFirstLine : True = premiere ligne en gras (titre)
+'   widthPx       : 0 = largeur ajustee au texte (v4.7, au moins TOAST_W)
+'   soundPath     : chemin local d'un .wav joue par le HTA ("" = silence)
+' En multi-lignes : hauteur imposee par l'appelant -> chaque ligne trop
+' longue finit par "..." (la hauteur demandee reste fiable) ; hauteur
+' automatique -> elle passe a la ligne (v4.7).
+' ---------------------------------------------------------------------
+Public Sub NotifyEx(ByVal message As String, Optional ByVal borderColor As String = "", _
+                    Optional ByVal durationMs As Long = 0, Optional ByVal heightPx As Long = 0, _
+                    Optional ByVal boldFirstLine As Boolean = False, _
+                    Optional ByVal widthPx As Long = 0, _
+                    Optional ByVal soundPath As String = "")
+    ShowToast message, borderColor, durationMs, heightPx, boldFirstLine, widthPx, soundPath, "", "", ""
+End Sub
+
+' ---------------------------------------------------------------------
+' NotifyAction (v4.8)
+' Toast avec un BOUTON a droite du texte. Un clic sur le bouton arme la cle
+' modDefer deferKey avec deferArg ; un clic ailleurs ferme le toast ; sans
+' clic, il se ferme seul. Rien n'est bloque.
+'   buttonText : libelle deja localise
+'   otherWay   : autre facon de faire la meme action ("ou Alt+F8, ..."),
+'                affichee en derniere ligne tant qu'aucun clic n'a encore ete
+'                recu sur ce poste (registre Toolkit\Notify\Click)
+' Renvoie False si aucun toast avec bouton n'est possible (toasts desactives,
+' ancien affichage, editeur VBA ouvert, erreur) : l'appelant choisit alors un
+' autre moyen.
+' ---------------------------------------------------------------------
+Public Function NotifyAction(ByVal message As String, ByVal buttonText As String, _
+                             ByVal deferKey As String, ByVal deferArg As String, _
+                             Optional ByVal durationMs As Long = 0, _
+                             Optional ByVal otherWay As String = "", _
+                             Optional ByVal borderColor As String = "") As Boolean
+    NotifyAction = False
+    If modDefer.IsFrozen() Or Not QuietMode() Then Exit Function
+    If Len(otherWay) > 0 And GetSetting(REG_APP, REG_NOTIFY, "Click", "") <> "1" Then
+        message = message & vbLf & otherWay
+    End If
+    NotifyAction = ShowToast(message, borderColor, durationMs, 0, True, 0, "", _
+                             buttonText, deferKey, deferArg)
+End Function
+
+Private Function ShowToast(ByVal message As String, ByVal borderColor As String, _
+                           ByVal durationMs As Long, ByVal heightPx As Long, _
+                           ByVal boldFirstLine As Boolean, ByVal widthPx As Long, _
+                           ByVal soundPath As String, ByVal buttonText As String, _
+                           ByVal deferKey As String, ByVal deferArg As String) As Boolean
+    ShowToast = False
+    On Error GoTo ErrH
+
+    ' v4.2 : garantir la config chargee (les g_Toast* sont lus en direct ;
+    ' apres un Ctrl+S VBE ils vaudraient 0 -> toasts muets, duree nulle).
+    modConfig.EnsureLoaded
+
+    ' Garde globale : si les toasts sont desactives, ne rien faire.
+    If Not modConfig.ToastEnabled() Then
+        modDebugLog.DDebug MOD_NAME, "Toast desactive (ToastEnabled=0), skip"
+        Exit Function
+    End If
+
+    If Len(borderColor) = 0 Then borderColor = modConfig.ToastColorFiled()
+
+    If durationMs <= 0 Then
+        durationMs = modConfig.ToastDurationMs()
+        If durationMs <= 0 Then durationMs = 3000
+        durationMs = ReadingTimeMs(message, durationMs)      ' v4.7
+    End If
+    ' v4.7 : taille non imposee -> ajustee au texte.
+    Dim wrapLines As Boolean
+    wrapLines = (heightPx <= 0)
+    If widthPx <= 0 Then widthPx = AutoWidth(message)
+    If heightPx <= 0 Then heightPx = AutoHeight(message, widthPx)
+    If Len(buttonText) > 0 Then widthPx = widthPx + BUTTON_W      ' v4.8
+
+    ' v4.8 : pas de minuterie pendant une modification du code.
+    ' Outlook en arriere-plan : affichage inchange, sauf reglage ou bouton (le
+    ' clic doit etre surveille).
+    Dim quiet As Boolean, fromOutlook As Boolean
+    fromOutlook = modUi.OutlookIsForeground()
+    quiet = False
+    If fromOutlook Or Len(buttonText) > 0 Or modConfig.CfgB("ToastOverApps", False) Then
+        If QuietMode() Then quiet = Not modDefer.IsFrozen()
+    End If
+
+    Dim htaPath As String, toastTitle As String
+    htaPath = WriteHTA(message, borderColor, durationMs, widthPx, heightPx, boldFirstLine, soundPath, _
+                       wrapLines, toastTitle, buttonText)
+    If Len(htaPath) = 0 Then Exit Function   ' echec ecriture, deja logue
+
+    Dim sh As Object
+    Set sh = CreateObject("WScript.Shell")
+    ' v4.8 : fenetre active notee ; verrou pour un toast qui arrive de lui-meme
+    ' (cf. en-tete, b), leve par ToastWatchStep une fois le toast en place.
+    Dim prevWnd As LongPtr
+    prevWnd = GetForegroundWindow()
+    If mLocked And modCommon.ElapsedMs(mLockMs) > LOCK_MAX_MS Then UnlockForeground   ' filet
+    If quiet Then
+        If mUseFiledMonitor Or Len(deferKey) > 0 Or modDefer.InTask() Then LockForeground
+    End If
+    ' 3e parametre False = non bloquant : VBA continue immediatement.
+    ' v4.8 : 4 = afficher sans activer (1 = ancien affichage).
+    sh.Run "mshta.exe """ & htaPath & """", IIf(quiet, 4, 1), False
+    TrackToast toastTitle, prevWnd, fromOutlook, quiet, durationMs, heightPx, deferKey, deferArg
+    ShowToast = True
+
+    ' Log ASCII (pas d'accents dans les logs). v4.6 (F10-13) : DEBUG, la
+    ' ligne de l'appelant dit deja ce que le toast annonce.
+    modDebugLog.DDebug MOD_NAME, "Toast affiche"
+    Exit Function
+
+ErrH:
+    ' Une notification ne doit JAMAIS casser le flux appelant.
+    modDebugLog.DError MOD_NAME, "NotifyEx error " & Err.Number & _
+        " - " & Err.Description
+    UnlockForeground
+End Function
+
+' ---------------------------------------------------------------------
+' Suivi d'un toast apres son lancement (v4.8)
+'   TrackToast      : inscrit le toast (place occupee, action) et arme
+'                     ToastWatch s'il y a quelque chose a surveiller.
+'   ToastWatchStep  : cible modDefer, toutes les 250 ms tant qu'un toast est
+'                     attendu, vient d'arriver ou porte un bouton. Une seule
+'                     minuterie pour tous les toasts.
+' ---------------------------------------------------------------------
+Private Sub TrackToast(ByVal toastTitle As String, ByVal prevWnd As LongPtr, _
+                       ByVal fromOutlook As Boolean, ByVal quiet As Boolean, _
+                       ByVal durationMs As Long, ByVal heightPx As Long, _
+                       ByVal deferKey As String, ByVal deferArg As String)
+    On Error Resume Next
+    Dim i As Long, k As Long, nowMs As Double
+    Dim fresh As ToastInfo
+    nowMs = modCommon.TickMs()
+    FreeOldSlots nowMs
+    k = 0
+    For i = 1 To TOAST_SLOTS
+        If mT(i).Stage = ST_FREE Then
+            k = i
+            Exit For
+        End If
+    Next i
+    If k = 0 Then                       ' tous pris : le plus ancien sans bouton laisse sa place
+        For i = 1 To TOAST_SLOTS
+            If Len(mT(i).ActionKey) = 0 Then
+                If k = 0 Then
+                    k = i
+                ElseIf mT(i).StartMs < mT(k).StartMs Then
+                    k = i
+                End If
+            End If
+        Next i
+        If k = 0 Then k = 1
+    End If
+
+    fresh.Title = toastTitle
+    fresh.PrevWnd = prevWnd
+    fresh.FromOutlook = fromOutlook
+    fresh.StartMs = nowMs
+    fresh.EndMs = nowMs + LAUNCH_MS + durationMs
+    fresh.ActionKey = deferKey
+    fresh.ActionArg = deferArg
+    fresh.hMon = mPlaceMon
+    fresh.OffsetPx = mPlaceOffset
+    fresh.HeightPx = heightPx
+    fresh.Stage = IIf(quiet, ST_WAIT, ST_UP)     ' ancien affichage : place occupee seulement
+    mT(k) = fresh
+    mLastTitle = toastTitle
+    If quiet Then modDefer.ArmUniqueMs WATCH_KEY, WATCH_MS
+    Err.Clear
+End Sub
+
+Public Sub ToastWatchStep()
+    On Error Resume Next
+    Dim i As Long, nowMs As Double, arriving As Boolean, more As Boolean
+    If modDefer.IsFrozen() Then          ' editeur VBA ouvert entre-temps : on arrete la
+        UnlockForeground
+        For i = 1 To TOAST_SLOTS
+            If mT(i).Stage <> ST_FREE Then mT(i).Stage = ST_UP
+            mT(i).ActionKey = ""
+        Next i
+        Exit Sub
+    End If
+    nowMs = modCommon.TickMs()
+    FreeOldSlots nowMs
+    For i = 1 To TOAST_SLOTS
+        If mT(i).Stage <> ST_FREE Then
+            WatchOne i, nowMs
+            Select Case mT(i).Stage
+                Case ST_WAIT, ST_RAISE
+                    arriving = True
+                    more = True
+                Case ST_SETTLE
+                    more = True
+                Case ST_UP
+                    If Len(mT(i).ActionKey) > 0 Then more = True
+            End Select
+        End If
+    Next i
+    If mLocked Then
+        If Not arriving Or nowMs - mLockMs > LOCK_MAX_MS Then UnlockForeground
+    End If
+    If more Then modDefer.ArmUniqueMs WATCH_KEY, WATCH_MS
+    Err.Clear
+End Sub
+
+' Un pas de surveillance du toast i.
+Private Sub WatchOne(ByVal i As Long, ByVal nowMs As Double)
+    On Error Resume Next
+    Dim h As LongPtr, isTest As Boolean
+    isTest = IsTestToast(i)
+    Select Case mT(i).Stage
+        Case ST_WAIT
+            mT(i).Ticks = mT(i).Ticks + 1
+            h = ToastWindow(mT(i).Title)
+            If h = 0 Then
+                If nowMs - mT(i).StartMs > WAIT_WINDOW_MS Then
+                    ' Peu de passages = Outlook etait occupe : le toast a pu
+                    ' s'afficher et se fermer sans etre vu, rien a conclure.
+                    If mT(i).Ticks >= WAIT_MIN_TICKS Then
+                        QuietResult False, "fenetre introuvable apres " & (WAIT_WINDOW_MS \ 1000) & " s"
+                    End If
+                    CloseSlot i, False
+                End If
+                Exit Sub
+            End If
+            mT(i).hWnd = h
+            GiveBack i
+            If isTest Then mTestShownMs = nowMs - mT(i).StartMs
+            If CanRaise(i) Then
+                RaiseToast h
+                mT(i).Stage = ST_RAISE
+            Else
+                If isTest Then mTestHidden = True
+                mT(i).Stage = ST_SETTLE      ' autre application active : laisse derriere
+            End If
+
+        Case ST_RAISE
+            If IsWindow(mT(i).hWnd) = 0 Then
+                CloseSlot i, False
+                Exit Sub
+            End If
+            GiveBack i
+            If (GetWindowLongPtrW(mT(i).hWnd, GWL_EXSTYLE) And WS_EX_TOPMOST) <> 0 Then
+                If isTest Then mTestTop = True
+                QuietResult True, ""
+                mT(i).Stage = ST_SETTLE
+            Else
+                mT(i).Tries = mT(i).Tries + 1
+                If mT(i).Tries >= RAISE_TRIES Then
+                    QuietResult False, "impossible de la placer au-dessus des fenetres"
+                    mT(i).Stage = ST_SETTLE
+                Else
+                    RaiseToast mT(i).hWnd
+                End If
+            End If
+
+        Case ST_SETTLE
+            GiveBack i
+            If mT(i).Took Then
+                If isTest Then mTestTook = True
+                If Not mTookNoted Then
+                    mTookNoted = True
+                    modDebugLog.DInfo MOD_NAME, "Une notification a pris la main un instant (rendue a la fenetre d'avant)"
+                End If
+            End If
+            mT(i).Stage = ST_UP
+
+        Case ST_UP
+            If Len(mT(i).ActionKey) > 0 Then
+                If IsWindow(mT(i).hWnd) = 0 Then
+                    CloseSlot i, False
+                ElseIf Right$(WindowTitle(mT(i).hWnd), Len(CLICK_SUFFIX)) = CLICK_SUFFIX Then
+                    CloseSlot i, True
+                End If
+            End If
+    End Select
+    Err.Clear
+End Sub
+
+' Fenetre visible du toast de ce titre (ou deja clique), 0 si pas encore la.
+Private Function ToastWindow(ByVal toastTitle As String) As LongPtr
+    On Error Resume Next
+    Dim h As LongPtr, clickedTitle As String
+    ToastWindow = 0
+    h = FindWindowW(0, StrPtr(toastTitle))
+    If h = 0 Then
+        clickedTitle = toastTitle & CLICK_SUFFIX
+        h = FindWindowW(0, StrPtr(clickedTitle))
+    End If
+    If h <> 0 Then
+        If IsWindowVisible(h) <> 0 Then ToastWindow = h
+    End If
+    Err.Clear
+End Function
+
+' Au-dessus des autres fenetres, sans l'activer. Demande postee a la fenetre
+' (SWP_ASYNCWINDOWPOS) : Outlook n'attend jamais mshta.
+Private Sub RaiseToast(ByVal h As LongPtr)
+    On Error Resume Next
+    SetWindowPos h, HWND_TOPMOST, 0, 0, 0, 0, _
+        SWP_NOSIZE Or SWP_NOMOVE Or SWP_NOACTIVATE Or SWP_ASYNCWINDOWPOS
+End Sub
+
+' Le toast i a pris la main : rendue a la fenetre active avant lui (verrou
+' leve d'abord : il s'appliquerait aussi a cet appel).
+Private Sub GiveBack(ByVal i As Long)
+    On Error Resume Next
+    If GetForegroundWindow() <> mT(i).hWnd Then Exit Sub
+    mT(i).Took = True
+    UnlockForeground
+    If mT(i).PrevWnd <> 0 And mT(i).PrevWnd <> mT(i).hWnd Then
+        If IsWindow(mT(i).PrevWnd) <> 0 Then SetForegroundWindow mT(i).PrevWnd
+    End If
+End Sub
+
+Private Function IsTestToast(ByVal i As Long) As Boolean
+    IsTestToast = False
+    If Len(mTestTitle) > 0 Then IsTestToast = (StrComp(mT(i).Title, mTestTitle, vbBinaryCompare) = 0)
+End Function
+
+' Fin du suivi du toast i ; clicked = clic sur son bouton : toast ferme et
+' action lancee (hors de cette minuterie).
+Private Sub CloseSlot(ByVal i As Long, ByVal clicked As Boolean)
+    On Error Resume Next
+    Dim key As String, arg As String, wasTest As Boolean
+    key = mT(i).ActionKey
+    arg = mT(i).ActionArg
+    wasTest = IsTestToast(i)
+    mT(i).ActionKey = ""
+    If clicked Then
+        PostMessageW mT(i).hWnd, WM_CLOSE, 0, 0
+        If GetSetting(REG_APP, REG_NOTIFY, "Click", "") <> "1" Then
+            SaveSetting REG_APP, REG_NOTIFY, "Click", "1"
+            modDebugLog.DInfo MOD_NAME, "Bouton de notification : clic recu (fonctionne sur ce poste)"
+        End If
+    End If
+    mT(i).Stage = ST_FREE
+    If wasTest Then
+        mTestTitle = ""
+        modDefer.ArmMs "ToastTest", WATCH_MS, IIf(clicked, "clicked", "closed")
+    ElseIf clicked And Len(key) > 0 Then
+        modDefer.ArmMs key, WATCH_MS, arg
+    End If
+    Err.Clear
+End Sub
+
+' Emplacements dont le toast est ferme : fenetre disparue, ou duree passee.
+Private Sub FreeOldSlots(ByVal nowMs As Double)
+    On Error Resume Next
+    Dim i As Long, gone As Boolean
+    For i = 1 To TOAST_SLOTS
+        If mT(i).Stage = ST_UP Then
+            If mT(i).hWnd <> 0 Then
+                gone = (IsWindow(mT(i).hWnd) = 0)
+            Else
+                gone = (nowMs > mT(i).EndMs)
+            End If
+            ' Bouton : ToastWatchStep s'en charge ; ici, seulement les oublies.
+            If Len(mT(i).ActionKey) > 0 Then gone = (nowMs > mT(i).EndMs + 2 * WAIT_WINDOW_MS)
+            If gone Then
+                mT(i).ActionKey = ""
+                mT(i).Stage = ST_FREE
+            End If
+        End If
+    Next i
+    Err.Clear
+End Sub
+
+' Hauteur a laisser libre sous le nouveau toast : premiere place, en partant
+' du bas, qu'aucun toast encore affiche sur le meme ecran n'occupe. maxPx =
+' hauteur utile de l'ecran ; plus de place : retour en bas.
+Private Function StackOffset(ByVal hMon As LongPtr, ByVal heightPx As Long, ByVal maxPx As Long) As Long
+    On Error Resume Next
+    Dim i As Long, turn As Long, off As Long, moved As Boolean
+    StackOffset = 0
+    FreeOldSlots modCommon.TickMs()
+    off = 0
+    For turn = 1 To TOAST_SLOTS
+        moved = False
+        For i = 1 To TOAST_SLOTS
+            If mT(i).Stage <> ST_FREE And mT(i).hMon = hMon Then
+                If off < mT(i).OffsetPx + mT(i).HeightPx + STACK_GAP And _
+                   mT(i).OffsetPx < off + heightPx + STACK_GAP Then
+                    off = mT(i).OffsetPx + mT(i).HeightPx + STACK_GAP
+                    moved = True
+                End If
+            End If
+        Next i
+        If Not moved Then Exit For
+    Next turn
+    If off + heightPx + 2 * TOAST_MARGIN <= maxPx Then StackOffset = off
+    Err.Clear
+End Function
+
+' Le toast i peut-il passer au-dessus des fenetres ? Oui si Outlook est
+' l'application active. Sinon, seulement avec ToastOverApps=1, et jamais
+' par-dessus une application en plein ecran (2 = plein ecran, 3 = plein ecran
+' 3D, 4 = mode presentation).
+Private Function CanRaise(ByVal i As Long) As Boolean
+    On Error Resume Next
+    Dim st As Long
+    CanRaise = False
+    If GetForegroundWindow() = mT(i).hWnd Then
+        CanRaise = mT(i).FromOutlook         ' il a pris la main et ne l'a pas rendue
+    Else
+        CanRaise = modUi.OutlookIsForeground()
+    End If
+    If CanRaise Then Exit Function
+    If Not modConfig.CfgB("ToastOverApps", False) Then Exit Function
+    st = 0
+    CanRaise = True
+    If SHQueryUserNotificationState(st) = 0 Then
+        If st >= 2 And st <= 4 Then CanRaise = False
+    End If
+    Err.Clear
+End Function
+
+Private Sub LockForeground()
+    On Error Resume Next
+    ' 0 = refuse (Outlook n'est pas au premier plan) : rien a proteger, une
+    ' fenetre lancee en arriere-plan ne prend pas la main.
+    If LockSetForegroundWindow(LSFW_LOCK) <> 0 Then mLocked = True
+    mLockMs = modCommon.TickMs()
+    Err.Clear
+End Sub
+
+Private Sub UnlockForeground()
+    On Error Resume Next
+    If mLocked Then LockSetForegroundWindow LSFW_UNLOCK
+    mLocked = False
+    Err.Clear
+End Sub
+
+Private Function WindowTitle(ByVal h As LongPtr) As String
+    On Error Resume Next
+    Dim buf As String, n As Long
+    WindowTitle = ""
+    buf = String$(128, vbNullChar)
+    n = GetWindowTextW(h, StrPtr(buf), 128)
+    If n > 0 Then WindowTitle = Left$(buf, n)
+    Err.Clear
+End Function
+
+' Affichage sans prise de main en service ? (registre, lu une fois)
+Private Function QuietMode() As Boolean
+    On Error Resume Next
+    If Not mQuietLoaded Then
+        mQuiet = GetSetting(REG_APP, REG_NOTIFY, "Quiet", "")
+        mQuietLoaded = True
+    End If
+    QuietMode = (mQuiet <> "0")
+End Function
+
+Private Sub QuietSet(ByVal v As String)
+    On Error Resume Next
+    mQuiet = v
+    mQuietLoaded = True
+    SaveSetting REG_APP, REG_NOTIFY, "Quiet", v
+    Err.Clear
+End Sub
+
+' Resultat du controle d'un toast. Premier succes : note une fois au journal.
+' QUIET_MAX_FAILS echecs de suite : retour a l'ancien affichage.
+Private Sub QuietResult(ByVal ok As Boolean, ByVal why As String)
+    On Error Resume Next
+    If ok Then
+        mFails = 0
+        If mQuiet <> "1" Then
+            QuietSet "1"
+            modDebugLog.DInfo MOD_NAME, "Controle : notification bien placee au-dessus des fenetres (nouvel affichage garde)"
+        End If
+        Exit Sub
+    End If
+    mFails = mFails + 1
+    modDebugLog.DInfo MOD_NAME, "Controle : " & why & " (" & mFails & " sur " & QUIET_MAX_FAILS & ")"
+    If mFails >= QUIET_MAX_FAILS Then
+        QuietSet "0"
+        mFails = 0
+        modDebugLog.DError MOD_NAME, "Notifications : retour a l'ancien affichage (ToastFocusTest pour reessayer)"
+    End If
+    Err.Clear
+End Sub
+
+' ---------------------------------------------------------------------
+' ToastFocusTest (v4.8) - essai guide sur le poste (Alt+F8). Trois secondes
+' apres OK, une notification avec un bouton s'affiche pendant 20 s ;
+' ToastTestStep (cle modDefer "ToastTest") donne le resultat a l'ecran et au
+' journal. Ne touche a aucun mail.
+' ---------------------------------------------------------------------
+Public Sub ToastFocusTest()
+    On Error Resume Next
+    If modDefer.IsFrozen() Then
+        modUi.Inform T("Ferme d'abord l'~editeur VBA, puis relance l'essai (Alt+F8, ToastFocusTest).", _
+                       "Close the VBA editor first, then run the test again (Alt+F8, ToastFocusTest)."), TestTitle()
+        Exit Sub
+    End If
+    QuietSet ""
+    mFails = 0
+    mTestTitle = ""
+    modUi.Inform T("Essai des notifications (20 secondes)." & vbCrLf & vbCrLf & _
+                   "1. Clique sur OK, puis tape du texte dans un nouveau mail (sans l'envoyer)." & vbCrLf & _
+                   "2. Une notification s'affiche en bas ~a droite : continue ~a taper, " & _
+                   "aucune lettre ne doit manquer." & vbCrLf & _
+                   "3. Clique ensuite sur son bouton.", _
+                   "Notification test (20 seconds)." & vbCrLf & vbCrLf & _
+                   "1. Click OK, then type some text in a new mail (do not send it)." & vbCrLf & _
+                   "2. A notification appears at the bottom right: keep typing, no letter should be missing." & vbCrLf & _
+                   "3. Then click its button."), TestTitle()
+    modDefer.Arm "ToastTest", 3, "show"
+End Sub
+
+Private Function TestTitle() As String
+    TestTitle = T("Essai des notifications", "Notification test")
+End Function
+
+Public Sub ToastTestStep(ByVal what As String)
+    On Error Resume Next
+    Dim okAll As Boolean, clicked As Boolean, msg As String
+    If what = "show" Then
+        mTestShownMs = -1
+        mTestTook = False
+        mTestTop = False
+        mTestHidden = False
+        If NotifyAction(T("Essai : continue ~a taper", "Test: keep typing") & vbLf & _
+                        T("Puis clique sur le bouton.", "Then click the button."), _
+                        "OK", "ToastTest", "clicked", 20000) Then
+            mTestTitle = mLastTitle
+        Else
+            modUi.Fail T("Notification impossible (notifications d~esactiv~ees, ou erreur au journal).", _
+                         "Cannot show a notification (disabled, or error in the log)."), TestTitle()
+        End If
+        Exit Sub
+    End If
+
+    ' Resultat.
+    clicked = (what = "clicked")
+    okAll = (mTestShownMs >= 0 And (mTestTop Or mTestHidden))
+    msg = T("Notification trouv~ee ~a l'~ecran : ", "Notification found on screen: ")
+    If mTestShownMs >= 0 Then
+        msg = msg & T("oui, en ", "yes, in ") & Format$(mTestShownMs / 1000, "0.0") & " s"
+    Else
+        msg = msg & T("non", "no")
+    End If
+    msg = msg & vbCrLf & T("Au-dessus des autres fen~xtres : ", "Above the other windows: ") & YesNo(mTestTop) & vbCrLf & _
+          T("Frappe interrompue : ", "Typing interrupted: ") & YesNo(mTestTook) & vbCrLf & _
+          T("Clic sur le bouton re~cu : ", "Button click received: ") & YesNo(clicked) & vbCrLf & vbCrLf
+    If Not okAll Then
+        QuietSet "0"
+        msg = msg & T("L'ancien affichage des notifications est remis.", "The former notification display is restored.")
+    ElseIf mTestHidden Then
+        QuietSet "1"
+        msg = msg & T("Outlook n'~etait pas au premier plan : relance l'essai en restant dans Outlook.", _
+                      "Outlook was not the active application: run the test again and stay in Outlook.")
+    ElseIf mTestTook Then
+        QuietSet "1"
+        msg = msg & T("La main a ~et~e reprise un court instant, puis rendue.", _
+                      "Focus was taken for a short moment, then given back.")
+    ElseIf Not clicked Then
+        QuietSet "1"
+        msg = msg & T("Affichage correct. Si tu as cliqu~e sur le bouton, relance l'essai.", _
+                      "Display is fine. If you did click the button, run the test again.")
+    Else
+        QuietSet "1"
+        msg = msg & T("Tout va bien, rien ~a faire de plus.", "All good, nothing else to do.")
+    End If
+    modDebugLog.DInfo MOD_NAME, "ToastFocusTest : trouvee en " & CLng(mTestShownMs) & " ms, au-dessus=" & mTestTop & _
+        ", autre application active=" & mTestHidden & ", prise de main=" & mTestTook & ", clic=" & clicked & _
+        " -> " & IIf(okAll, "nouvel affichage", "ancien affichage")
+    If okAll Then
+        modUi.Inform msg, TestTitle()
+    Else
+        modUi.Inform msg, TestTitle(), vbExclamation
+    End If
+End Sub
+
+Private Function YesNo(ByVal b As Boolean) As String
+    If b Then YesNo = T("oui", "yes") Else YesNo = T("non", "no")
+End Function
+
+' ---------------------------------------------------------------------
+' AutoWidth / AutoHeight / ReadingTimeMs (v4.7) - taille et duree d'un toast
+' d'apres son texte. Un texte court (une ou deux lignes d'environ 42
+' caracteres) rend TOAST_W x TOAST_H et la duree de base : rendu historique.
+' Le calcul des retours a la ligne suit les mots, comme l'affichage.
+' ---------------------------------------------------------------------
+Private Function AutoWidth(ByVal message As String) As Long
+    Dim lines() As String, i As Long, w As Long, longest As Long
+    lines = Split(Replace(message, vbCrLf, vbLf), vbLf)
+    longest = 0
+    For i = LBound(lines) To UBound(lines)
+        If Len(lines(i)) > longest Then longest = Len(lines(i))
+    Next i
+    w = TOAST_PAD_W + longest * TOAST_CHAR_PX
+    If w < TOAST_W Then w = TOAST_W
+    If w > TOAST_W_MAX Then w = TOAST_W_MAX
+    AutoWidth = w
+End Function
+
+Private Function AutoHeight(ByVal message As String, ByVal widthPx As Long) As Long
+    Dim lines() As String, i As Long, n As Long, h As Long, perLine As Long
+    perLine = (widthPx - TOAST_PAD_W) \ TOAST_CHAR_PX
+    If perLine < 10 Then perLine = 10
+    lines = Split(Replace(message, vbCrLf, vbLf), vbLf)
+    n = 0
+    For i = LBound(lines) To UBound(lines)
+        n = n + WrappedLines(lines(i), perLine)
+    Next i
+    h = TOAST_PAD_H + n * TOAST_LINE_H
+    If h < TOAST_H Then h = TOAST_H
+    If h > TOAST_H_MAX Then h = TOAST_H_MAX
+    AutoHeight = h
+End Function
+
+' Nombre de lignes affichees pour un texte sans retour a la ligne, coupe aux
+' espaces ; un mot plus long que la ligne est coupe en plusieurs.
+Private Function WrappedLines(ByVal txt As String, ByVal perLine As Long) As Long
+    Dim words() As String, i As Long, used As Long, n As Long, w As Long
+    n = 1
+    used = 0
+    If Len(txt) > perLine Then
+        words = Split(txt, " ")
+        For i = LBound(words) To UBound(words)
+            w = Len(words(i))
+            If used > 0 And used + 1 + w > perLine Then
+                n = n + 1
+                used = 0
+            End If
+            If used > 0 Then used = used + 1
+            used = used + w
+            Do While used > perLine
+                n = n + 1
+                used = used - perLine
+            Loop
+        Next i
+    End If
+    WrappedLines = n
+End Function
+
+Private Function ReadingTimeMs(ByVal message As String, ByVal baseMs As Long) As Long
+    Dim extra As Long, ms As Long
+    ReadingTimeMs = baseMs
+    extra = Len(message) - TOAST_SHORT_CHARS
+    If extra <= 0 Then Exit Function
+    If extra > 1000 Then extra = 1000
+    ms = baseMs + extra * TOAST_MS_PER_CHAR
+    If ms > TOAST_MS_MAX Then ms = TOAST_MS_MAX
+    If ms > baseMs Then ReadingTimeMs = ms
+End Function
+
+' ---------------------------------------------------------------------
+' NotifyFiled
+' Raccourci : "Range dans : <dossier>" avec bordure de couleur configurable.
+' Utilise pour reponse rangee (modReplyInPlace) ET element envoye classe.
+' Libelle accentue via A() ("Rang~e dans : " -> "Range dans : ").
+' ---------------------------------------------------------------------
+Public Sub NotifyFiled(ByVal folderName As String)
+    mUseFiledMonitor = True
+    Notify modConfig.T("Rang~e dans : ", "Filed in: ") & folderName, modConfig.ToastColorFiled()
+    mUseFiledMonitor = False
+End Sub
+
+' ---------------------------------------------------------------------
+' NotifyKeptInSent
+' Notification pour le cas "mail NON deplace, reste dans Elements
+' envoyes". DESACTIVE par defaut (g_ToastKeptInSent=0). Neutral border.
+' ---------------------------------------------------------------------
+Public Sub NotifyKeptInSent()
+    If Not modConfig.ToastKeptInSent() Then Exit Sub
+    Notify modConfig.T("Reste dans les ~El~ements envoy~es", "Kept in Sent Items"), modConfig.ToastColorKept()
+End Sub
+
+' ---------------------------------------------------------------------
+' RememberToastMonitorFromForeground (v4, 2026-06-17)
+' Epingle, pour le PROCHAIN toast uniquement, le moniteur de la fenetre
+' actuellement au premier plan. A appeler quand cette fenetre est encore
+' la bonne reference - typiquement depuis Application_ItemSend, ou la
+' fenetre de reponse (Inspector) ou la fenetre courrier est encore active.
+' Ainsi le toast "reponse rangee", emis un instant plus tard (apres la
+' fermeture de la fenetre de reponse, quand GetForegroundWindow devient
+' instable), s'affiche sur le bon ecran : celui d'ou part le mail.
+' Best-effort : si la capture echoue, le toast retombe simplement sur
+' GetForegroundWindow (comportement actuel).
+' ---------------------------------------------------------------------
+Public Sub RememberToastMonitorFromForeground()
+    On Error Resume Next
+    mPinnedMonitor = 0
+    Dim hWnd As LongPtr
+    hWnd = GetForegroundWindow()
+    If hWnd = 0 Then Exit Sub
+    mPinnedMonitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST)
+End Sub
+
+' ---------------------------------------------------------------------
+' GetActiveToastPos (interne)
+' Calcule le coin bas-droite (coordonnees absolues, pixels) du WORK AREA
+' du moniteur qui heberge la fenetre Outlook active. Renvoie True si la
+' resolution a reussi (x,y remplis), False sinon (l'appelant retombe
+' alors sur le positionnement screen.* cote HTA).
+'
+' On utilise EN PRIORITE le moniteur epingle par
+' RememberToastMonitorFromForeground (cas "reponse rangee", consomme une
+' fois). Sinon, on part du HWND au premier plan (GetForegroundWindow) : au
+' moment ou un classement/une action declenche le toast, la fenetre active
+' EST Outlook (explorer ou inspector), donc ce HWND pointe le bon moniteur.
+' Si le premier plan n'est pas Outlook, MONITOR_DEFAULTTONEAREST garantit
+' quand meme un moniteur valide proche du curseur logique.
+' ---------------------------------------------------------------------
+Private Function GetActiveToastPos(ByRef x As Long, ByRef y As Long, _
+                                   ByVal widthPx As Long, ByVal heightPx As Long) As Boolean
+    On Error GoTo ErrH
+    GetActiveToastPos = False
+
+    Dim hWnd As LongPtr
+    Dim hMon As LongPtr
+
+    ' v4 : moniteur epingle par RememberToastMonitorFromForeground (cas
+    ' "reponse rangee") en priorite. Consomme immediatement (usage unique) :
+    ' les toasts suivants repartent sur GetForegroundWindow.
+    ' Pack v3 (D4) : uniquement pour le toast NotifyFiled.
+    If mPinnedMonitor <> 0 And mUseFiledMonitor Then
+        hMon = mPinnedMonitor
+        mPinnedMonitor = 0
+    Else
+        hWnd = GetForegroundWindow()
+        If hWnd = 0 Then Exit Function
+        hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST)
+    End If
+    If hMon = 0 Then Exit Function
+
+    Dim mi As MONITORINFO
+    mi.cbSize = Len(mi)
+    If GetMonitorInfo(hMon, mi) = 0 Then Exit Function
+
+    ' rcWork exclut la barre des taches : le toast ne la recouvre pas.
+    ' v4.8 : au-dessus des toasts encore affiches sur cet ecran.
+    mPlaceMon = hMon
+    mPlaceOffset = StackOffset(hMon, heightPx, mi.rcWork.Bottom - mi.rcWork.Top)
+    x = mi.rcWork.Right - widthPx - TOAST_MARGIN
+    y = mi.rcWork.Bottom - heightPx - TOAST_MARGIN - mPlaceOffset
+
+    GetActiveToastPos = True
+    Exit Function
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "GetActiveToastPos error " & Err.Number & _
+        " - " & Err.Description
+    GetActiveToastPos = False
+End Function
+
+' ---------------------------------------------------------------------
+' WriteHTA (interne)
+' Genere le contenu HTA et l'ecrit dans %TEMP%\notify_<heure>_<n>.hta
+' (nom unique), en UTF-8 via ADODB.Stream. Renvoie le chemin complet, ou
+' "" si echec.
+'
+' Le HTA :
+'   - <meta charset=utf-8> pour interpreter correctement les accents
+'   - fenetre sans bordure/menu/barre des taches (HTA:APPLICATION)
+'   - fond blanc, bordure gauche epaisse borderColor, neutral text colour
+'   - se positionne en bas-droite du moniteur Outlook (coordonnees
+'     absolues calculees cote VBA) ; fallback screen.* si indisponible
+'   - se ferme seul apres g_ToastDurationMs (window.setTimeout)
+'   - v4.6 : script en JavaScript (et non plus VBScript)
+' ---------------------------------------------------------------------
+Private Function WriteHTA(ByVal message As String, ByVal borderColor As String, _
+                          ByVal durationMs As Long, ByVal widthPx As Long, _
+                          ByVal heightPx As Long, ByVal boldFirstLine As Boolean, _
+                          ByVal soundPath As String, ByVal wrapLines As Boolean, _
+                          ByRef toastTitle As String, ByVal buttonText As String) As String
+    On Error GoTo ErrH
+    WriteHTA = ""
+    mPlaceMon = 0
+    mPlaceOffset = 0
+
+    Dim sh As Object
+    Set sh = CreateObject("WScript.Shell")
+    Dim tempDir As String
+    tempDir = sh.ExpandEnvironmentStrings("%TEMP%")
+
+    ' v4.2 : nom UNIQUE par toast. L'ancien notify.hta fixe pouvait etre
+    ' reecrit pendant que le mshta du toast precedent le chargeait (rafale)
+    ' -> toast perdu.
+    ' v4.6 (F2-09) : la purge ne vise plus TOUS les notify_*.hta : un mshta
+    ' qui demarre n'a pas encore ouvert son fichier pendant les premieres
+    ' centaines de millisecondes, et le toast suivant l'effacait. Seuls les
+    ' fichiers de toasts fermes depuis plus d'une minute partent.
+    PurgeOldHta tempDir
+    mHtaSeq = mHtaSeq + 1
+    Dim htaPath As String
+    htaPath = tempDir & "\" & HTA_PREFIX & Format(Now, "hhnnss") & "_" & mHtaSeq & ".hta"
+    ' v4.8 : titre unique, pour retrouver la fenetre et lire le clic.
+    toastTitle = TITLE_PREFIX & Format(Now, "hhnnss") & "-" & mHtaSeq
+
+    Dim textColor As String
+    textColor = modConfig.ToastColorText()
+    If Len(textColor) = 0 Then textColor = "#222222"
+
+    ' Echappement HTML du message (evite la casse si < > & dans un nom de dossier).
+    ' v4.4 : multi-lignes (vbLf -> <br>) et premiere ligne en gras optionnelle.
+    ' On echappe LIGNE PAR LIGNE puis on reassemble avec <br> : le <br> ne
+    ' doit pas passer par EscapeHTML.
+    Dim msgHtml As String
+    Dim lines() As String, li As Long
+    lines = Split(Replace(message, vbCrLf, vbLf), vbLf)
+    If UBound(lines) = LBound(lines) Then
+        ' 1 ligne : rendu historique (retour a la ligne autorise).
+        msgHtml = modCommon.EscapeHTML(message)
+    Else
+        ' Multi-lignes : un <div> par ligne. Hauteur imposee par l'appelant :
+        ' tronque par "..." si trop long, pour que la hauteur demandee
+        ' corresponde au nombre de lignes. v4.7 : hauteur automatique ->
+        ' retour a la ligne (AutoHeight en a tenu compte).
+        Dim lineStyle As String
+        If wrapLines Then
+            lineStyle = "word-wrap:break-word;"
+        Else
+            lineStyle = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
+        End If
+        msgHtml = "<div style='width:100%;'>"
+        For li = LBound(lines) To UBound(lines)
+            If li = LBound(lines) And boldFirstLine Then
+                msgHtml = msgHtml & "<div style='" & lineStyle & "font-weight:bold;'>" & _
+                          modCommon.EscapeHTML(lines(li)) & "</div>"
+            Else
+                msgHtml = msgHtml & "<div style='" & lineStyle & "'>" & _
+                          modCommon.EscapeHTML(lines(li)) & "</div>"
+            End If
+        Next li
+        msgHtml = msgHtml & "</div>"
+    End If
+
+    ' v4.8 : un clic ferme le toast. Bouton a droite du texte : un clic ajoute
+    ' CLICK_SUFFIX au titre (lu par WatchOne) et affiche "C'est note" ; Outlook
+    ' ferme alors le toast. Outlook occupe plus de 20 s : le toast le dit et
+    ' retire la demande.
+    Dim clickJs As String
+    clickJs = ""
+    If Len(buttonText) > 0 Then
+        msgHtml = "<table width='100%' cellpadding='0' cellspacing='0' " & _
+                  "style='table-layout:fixed;font-size:13px;line-height:1.3;color:" & textColor & ";'><tr>" & _
+                  "<td style='word-wrap:break-word;'><div id='m'>" & msgHtml & "</div>" & _
+                  "<div id='n' style='display:none;'>" & modCommon.EscapeHTML(T("C'est not~e.", "Noted.")) & "</div>" & _
+                  "<div id='l' style='display:none;'>" & modCommon.EscapeHTML(T("Outlook est occup~e : ~a refaire.", _
+                  "Outlook is busy: please try again.")) & "</div></td>" & _
+                  "<td width='" & (BUTTON_W - 10) & "' align='right'><span id='b' onclick='act()' style='cursor:pointer;" & _
+                  "border:1px solid " & borderColor & ";background:#f3f6fa;padding:5px 12px;font-weight:bold;white-space:nowrap;'>" & _
+                  modCommon.EscapeHTML(buttonText) & "</span></td></tr></table>"
+        clickJs = "  function show(id, on){ document.getElementById(id).style.display = on ? '' : 'none'; }" & vbCrLf & _
+                  "  function act(){ if (window.event) window.event.cancelBubble = true;" & vbCrLf & _
+                  "    document.title = '" & toastTitle & CLICK_SUFFIX & "';" & vbCrLf & _
+                  "    show('m', false); show('b', false); show('n', true);" & vbCrLf & _
+                  "    window.clearTimeout(tm); tm = window.setTimeout(late, 20000); }" & vbCrLf & _
+                  "  function late(){ document.title = '" & toastTitle & "';" & vbCrLf & _
+                  "    show('n', false); show('l', true);" & vbCrLf & _
+                  "    tm = window.setTimeout(function(){ window.close(); }, 5000); }" & vbCrLf
+    End If
+
+    ' Position : moniteur Outlook si resolvable, sinon fallback HTA screen.*.
+    ' v4.6 : instructions JavaScript.
+    Dim posX As Long, posY As Long
+    Dim moveJs As String
+    If GetActiveToastPos(posX, posY, widthPx, heightPx) Then
+        moveJs = "  window.moveTo(" & posX & "," & posY & ");" & vbCrLf
+    Else
+        moveJs = "  window.moveTo(screen.availWidth-" & (widthPx + TOAST_MARGIN) & _
+                 ", screen.availHeight-" & (heightPx + TOAST_MARGIN) & ");" & vbCrLf
+    End If
+
+    ' v4.5 : son joue par le HTA lui-meme (bgsound, moteur IE). Chemin en
+    ' file:/// avec slashes ; volume=0 = plein volume (echelle IE 0..-10000).
+    Dim soundHtml As String
+    soundHtml = ""
+    If Len(soundPath) > 0 Then
+        soundHtml = "<bgsound src=""file:///" & _
+                    modCommon.EscapeHTML(Replace(soundPath, "\", "/")) & _
+                    """ loop=""1"" volume=""0"" />" & vbCrLf
+    End If
+
+    Dim hta As String
+    hta = "<html><head>" & _
+          "<meta http-equiv=""Content-Type"" content=""text/html; charset=utf-8"" />" & vbCrLf & _
+          "<title>" & toastTitle & "</title>" & vbCrLf & _
+          "<HTA:APPLICATION ID='notif' BORDER='none' SCROLL='no' " & _
+          "SYSMENU='no' CAPTION='no' SHOWINTASKBAR='no' " & _
+          "MAXIMIZEBUTTON='no' MINIMIZEBUTTON='no' />" & vbCrLf & _
+          soundHtml & _
+          "</head>" & vbCrLf & _
+          "<body onclick='window.close()' style='margin:0;padding:0;background:#ffffff;" & _
+          "font-family:Segoe UI,Arial,sans-serif;overflow:hidden;'>" & vbCrLf & _
+          "<div style='border-left:6px solid " & borderColor & ";" & _
+          "height:100%;box-sizing:border-box;padding:14px 18px;" & _
+          "color:" & textColor & ";font-size:13px;line-height:1.3;" & _
+          "display:flex;align-items:center;" & _
+          "box-shadow:0 2px 8px rgba(0,0,0,0.18);'>" & _
+          msgHtml & "</div>" & vbCrLf & _
+          "<script type='text/javascript'>" & vbCrLf & _
+          "  window.resizeTo(" & widthPx & "," & heightPx & ");" & vbCrLf & _
+          moveJs & _
+          "  var tm = window.setTimeout(function(){ window.close(); }, " & durationMs & ");" & vbCrLf & _
+          clickJs & _
+          "</script></body></html>"
+
+    ' Ecriture UTF-8 via ADODB.Stream (FileSystemObject ne sait pas
+    ' ecrire en UTF-8 sans BOM proprement ; Stream gere l'encodage).
+    Dim stm As Object
+    Set stm = CreateObject("ADODB.Stream")
+    stm.Type = 2                 ' adTypeText
+    stm.Charset = "utf-8"
+    stm.Open
+    stm.WriteText hta
+    stm.SaveToFile htaPath, 2    ' adSaveCreateOverWrite
+    stm.Close
+
+    RememberHta htaPath, durationMs
+    WriteHTA = htaPath
+    Exit Function
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "WriteHTA error " & Err.Number & _
+        " - " & Err.Description
+    WriteHTA = ""
+End Function
+
+' ---------------------------------------------------------------------
+' RememberHta / PurgeOldHta (v4.6 - audit 11/2026, F2-09)
+' Chaque HTA ecrit est note avec son echeance (fermeture prevue du toast
+' + HTA_KEEP_MS). Au toast suivant, seuls les fichiers dont l'echeance est
+' passee sont effaces ; un fichier encore tenu par un mshta (effacement
+' refuse) est retente au tour suivant. Premier toast de la session (ou
+' apres une remise a zero du projet VBA) : effacement des restes des
+' sessions precedentes (aucun toast de cette session n'est en cours).
+' Aucun Dir$ : la boucle Dir$ d'un appelant n'est jamais perturbee.
+' ---------------------------------------------------------------------
+Private Sub RememberHta(ByVal htaPath As String, ByVal durationMs As Long)
+    On Error Resume Next
+    If mHtaFiles Is Nothing Then Set mHtaFiles = New Collection
+    mHtaFiles.Add Array(modCommon.TickMs() + CDbl(durationMs) + HTA_KEEP_MS, htaPath)
+    Do While mHtaFiles.Count > HTA_LIST_MAX
+        mHtaFiles.Remove 1
+    Loop
+End Sub
+
+Private Sub PurgeOldHta(ByVal tempDir As String)
+    On Error Resume Next
+    If mHtaFiles Is Nothing Then
+        Set mHtaFiles = New Collection
+        Kill tempDir & "\" & HTA_PREFIX & "*.hta"
+        Err.Clear
+        Exit Sub
+    End If
+
+    Dim i As Long, v As Variant, nowMs As Double, e As Long
+    nowMs = modCommon.TickMs()
+    For i = mHtaFiles.Count To 1 Step -1
+        v = mHtaFiles(i)
+        If nowMs >= CDbl(v(0)) Then
+            Err.Clear
+            Kill CStr(v(1))
+            e = Err.Number
+            Err.Clear
+            ' 0 = efface ; 53 = deja absent. Autre (fichier encore ouvert
+            ' par mshta) : nouvel essai au prochain toast.
+            If e = 0 Or e = 53 Then mHtaFiles.Remove i
+        End If
+    Next i
+End Sub
+
+' ---------------------------------------------------------------------
+' IsRectVisibleOnScreen (v4.6 - audit 11/2026, F1-11)
+' Une fenetre placee a (leftPx, topPx) avec cette taille (pixels d'ecran,
+' comme Explorer.Left / Top / Width / Height) serait-elle utilisable sur
+' un ecran BRANCHE ? Vrai si sa bande de titre (40 px du haut) recoupe la
+' zone de travail d'un moniteur sur au moins 100 px de large (ou toute sa
+' largeur si elle est plus etroite) : la fenetre se voit et se saisit a la
+' souris. Faux si elle tomberait hors de tout ecran (position memorisee
+' sur un second ecran debranche, portable seul).
+' API passive (MonitorFromRect / GetMonitorInfo). En cas d'erreur : Vrai
+' (on ne refuse pas un placement sur un simple doute).
+' Exemple (ThisOutlookSession, avant d'appliquer une position memorisee) :
+'     If Not modNotify.IsRectVisibleOnScreen(l, t, w, h) Then Exit Sub
+' ---------------------------------------------------------------------
+Public Function IsRectVisibleOnScreen(ByVal leftPx As Long, ByVal topPx As Long, _
+                                      ByVal widthPx As Long, ByVal heightPx As Long) As Boolean
+    On Error GoTo ErrH
+    IsRectVisibleOnScreen = False
+    If widthPx <= 0 Or heightPx <= 0 Then Exit Function
+
+    Dim r As RECT, band As Long
+    band = VISIBLE_BAND_PX
+    If heightPx < band Then band = heightPx
+    r.Left = leftPx
+    r.Top = topPx
+    r.Right = leftPx + widthPx
+    r.Bottom = topPx + band
+
+    Dim hMon As LongPtr
+    hMon = MonitorFromRect(r, MONITOR_DEFAULTTONULL)
+    If hMon = 0 Then Exit Function
+
+    Dim mi As MONITORINFO
+    mi.cbSize = Len(mi)
+    If GetMonitorInfo(hMon, mi) = 0 Then
+        IsRectVisibleOnScreen = True      ' un ecran recoupe, detail illisible
+        Exit Function
+    End If
+
+    Dim ix As Long, iy As Long, needW As Long
+    ix = MinL(r.Right, mi.rcWork.Right) - MaxL(r.Left, mi.rcWork.Left)
+    iy = MinL(r.Bottom, mi.rcWork.Bottom) - MaxL(r.Top, mi.rcWork.Top)
+    needW = VISIBLE_MIN_W_PX
+    If widthPx < needW Then needW = widthPx
+    IsRectVisibleOnScreen = (ix >= needW And iy > 0)
+    Exit Function
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "IsRectVisibleOnScreen error " & Err.Number & _
+        " - " & Err.Description
+    IsRectVisibleOnScreen = True
+End Function
+
+Private Function MinL(ByVal x As Long, ByVal y As Long) As Long
+    If x < y Then MinL = x Else MinL = y
+End Function
+
+Private Function MaxL(ByVal x As Long, ByVal y As Long) As Long
+    If x > y Then MaxL = x Else MaxL = y
+End Function
+

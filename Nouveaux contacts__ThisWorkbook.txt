@@ -1,0 +1,28 @@
+Option Explicit
+
+'=============================================================================
+' Code du module "ThisWorkbook" (Ce classeur) - Nouveaux contacts.xlsm - v1.0
+' A coller dans ThisWorkbook : VBE Excel (Alt+F11) -> double-clic sur
+' "ThisWorkbook" (ou "Ce classeur") sous VBAProject (Nouveaux contacts.xlsm)
+' -> tout remplacer par ce code. Prerequis : le module standard
+' modContactBook existe (Insertion > Module, nomme modContactBook).
+'
+' v1.0 (2026-12-02) : tous les evenements sont delegues a modContactBook :
+'   - activation           : onglet "Nouveaux contacts" re-selectionne
+'   - double-clic (objet)  : ouvre le mail d'origine dans Outlook
+'   - fermeture            : echeance de la barre d'etat annulee
+'=============================================================================
+Private Sub Workbook_Activate()
+    On Error Resume Next
+    modContactBook.ActivateRibbonTab
+End Sub
+
+Private Sub Workbook_BeforeClose(Cancel As Boolean)
+    On Error Resume Next
+    modContactBook.CancelStatusClear
+End Sub
+
+Private Sub Workbook_SheetBeforeDoubleClick(ByVal Sh As Object, ByVal Target As Range, Cancel As Boolean)
+    On Error Resume Next
+    modContactBook.OnBeforeDoubleClick Sh, Target, Cancel
+End Sub

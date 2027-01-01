@@ -1,0 +1,3164 @@
+Option Explicit
+
+' =====================================================================
+' modMeetingColor v13.8
+' v13.8 (2026-12-23) : message "Erreur : 0" d'un lot de coloration ou du
+' rattrapage interrompu : le numero et la cause sont de nouveau donnes, a
+' l'ecran et au journal (ils etaient effaces avant d'etre lus). Accents
+' manquants dans deux textes.
+' v13.7 (2026-12-11) : STATISTIQUES DE REUNIONS, retours sur les graphiques.
+' (a) Heures par mois : l'echelle affichait les heures divisees par dix
+' (format "0.0" des cellules lu par un Excel francais comme chiffre, point,
+' chiffre) -> heures entieres ; titre "total du mois". (b) Mois en "mm/yy",
+' sur une ligne. (c) Secteurs : nombre et pourcentage sur chaque part.
+' (d) Nouveau : reunions organisees par moi / recues (tableau a droite de
+' la synthese, graphique en secteurs ; cles ORG_N, ORG_MIN). (e) Titre du
+' graphique des organisations : "d'apres l'adresse e-mail des participants".
+' v13.6 (2026-12-11) : STATISTIQUES DE REUNIONS, suite du premier essai
+' reel. (a) Choix du calendrier quand il y en a plusieurs : le mien, ceux de
+' "Mes calendriers", les calendriers partages coches dans le volet (un seul
+' calendrier : aucune question). (b) Feuille Graphiques : reunions par mois,
+' heures par mois, part internes / externes, dix premieres organisations,
+' reunions par annee si la periode en couvre plusieurs (tableau par annee
+' ajoute a la synthese). (c) Creneaux sans invite portant une etiquette de
+' dossier comptes a part ("travail sur dossier" : ligne de synthese, colonne
+' d'heures par mois, motif dans la liste). (d) Organisations : adresses de
+' messagerie personnelle (gmail.com, outlook.fr...) regroupees.
+' MeetingStatsCounts : cles WORK_N, WORK_MIN, WORK_MIN|aaaa-mm ajoutees.
+' v13.5 (2026-12-11) : STATISTIQUES DE REUNIONS. Nouvelle commande
+' MeetingStats (Alt+F8) : nombre de reunions internes et externes sur une
+' periode saisie (deux dates, un mois ou une annee), heures, detail par
+' mois, organisations externes les plus vues (domaines des participants) et
+' liste des rendez-vous lus avec le motif quand ils sont ecartes, dans un
+' classeur Excel du dossier Sorties (Stats_Reunions_*.xlsx). LECTURE SEULE
+' du calendrier. Regles de comptage du suivi du temps (modSuiviTemps
+' v2.33) : acceptees ou organisees par moi ; ecartes : prives, annules,
+' refuses, provisoires, sans reponse, jours d'absence, journees entieres ;
+' heures = durees reelles (pas d'arrondi a la demi-heure). Interne / externe
+' = categorie deja posee (couleur), a defaut DetermineCategory. Lecture
+' interrompue (garde-fou ou erreur) : classeur produit, signale partiel.
+' Nouvelle fonction MeetingStatsCounts (memes compteurs, sans dialogue ni
+' classeur, pour un autre module). Aucune modification du code existant
+' (coloration, etiquetage, rattrapage).
+' v13.4 (2026-11-16) : audit 11/2026 - F6-10, F6-17 : (a) "Taguer RDV
+' recents" appelle modProjectTag.CheckAssignment en mode lot : la recherche
+' s'ouvre directement pour chaque RDV (plus de question Oui/Non), Annuler
+' passe au suivant, STOP tape dans la recherche arrete le lot (compteur
+' "passes" et mention dans le bilan). (b) Variable locale "a" renommee
+' "ap" dans les procedures qui affichent des textes traduits (et les cas
+' latents ApplyCategory / CatchUpUncolored), regle T()/A() du projet.
+' (c) integration - F6-18 : commentaire du rattrapage des couleurs
+' (branche par modDefer "CatchUpColor", plus par Application.OnTime) ;
+' marque MSGLOOP-OK sur CleanSelectedItem (seules des longueurs affichees).
+' v13.3 (2026-09-01) : CRENEAU PERSONNEL. (a) DetermineCategory : un
+' RENDEZ-VOUS (olNonMeeting) dont je suis l'organisateur (ou sans
+' organisateur) n'a aucune couleur auto, quel que soit l'etat residuel de
+' Recipients (une reunion videe de ses invites puis convertie garde parfois
+' l'organisateur en destinataire). Un RDV transfere par un tiers (Organizer
+' externe) reste evalue. (b) Nouvelle fonction publique ClearAutoCategory :
+' retire la categorie auto sans passer par le verdict ni le cooldown ;
+' appelee par modMeetingToAppointment.DemoteIfEmptyMeeting apres la
+' conversion (la couleur posee quand l'item etait encore olMeeting restait,
+' le cooldown d'ApplyCategory ecartant l'ItemChange suivant). (c) SetStatus
+' passe par modCommon.SetStatus (Explorer.StatusBar n'est pas inscriptible).
+' (d) MOD_VERSION / ModVersion ajoutes.
+' v13.2 (2026-07-05) : lecture config via getters modConfig (EnsureLoaded-
+' safe) au lieu des globales g_ en direct (InternalDomains, categories
+' interne/externe) : domaines vides apres un Ctrl+S VBE = tous les RDV
+' juges "externes".
+' v13.1 (2026-07-05) : les 3 filtres DASL construisaient la date via
+' Format("mm/dd/yyyy hh:nn AM/PM") dont les jetons / et : suivent les
+' reglages regionaux Windows (separateur personnalise = filtre casse en
+' silence) -> modCommon.FormatDaslDate (construction manuelle,
+' locale-proof, meme logique que le helper prive de modAntiOverlap).
+' Purpose (EN): auto-colors appointments by participant nature (internal vs
+'   external) using the configured internal domains, and provides manual batch
+'   coloring/tagging over a recent window. Organizer and recipients are both
+'   resolved to SMTP; a single external participant flips the verdict to
+'   "external". Category comparison is set-based (order/separator/case
+'   insensitive) to avoid the Outlook ListSeparator re-normalization loop.
+'   Calendar events are suspended during batch loops (see ThisOutlookSession).
+'
+' Coloration auto des RDV selon la nature des participants (interne /
+' externe), d'apres les domaines internes configures. Comparaison de
+' categories ensembliste (ordre/separateur/casse ignores) pour eviter la
+' boucle de re-normalisation du ListSeparator Outlook.
+' (Historique des versions -> CHANGELOG.)
+' =====================================================================
+
+Private Const MOD_NAME As String = "MeetingColor"
+Private Const MOD_VERSION As String = "v13.8 - 2026-12-23"
+
+' Parametres externalises dans config.ini (lus via modConfig.g_*) :
+'   g_InternalDomains          (cle InternalDomains)          - domaines internes
+'   g_ExternalMeetingCategory  (cle ExternalMeetingCategory)  - nom categorie externe
+'   g_InternalMeetingCategory  (cle InternalMeetingCategory)  - nom categorie interne
+
+' Garde anti-reentrance asynchrone : on memorise le dernier EntryID sauve
+' et l'instant. Si le meme item revient dans les COOLDOWN_SEC, on skippe.
+Private Const COOLDOWN_SEC As Long = 5
+
+Private bApplyingNow As Boolean
+Private gLastEntryID As String
+Private gLastSaveAt As Date
+
+' --- v13.5 : statistiques de reunions (MeetingStats) -------------------------
+' Jours d'absence : memes valeurs que le suivi du temps (modSuiviTemps
+' v2.31) - au moins STATS_ABS_MIN_H heures en "Absent" dans la fenetre
+' STATS_ABS_START_H h - STATS_ABS_END_H h.
+Private Const STATS_ABS_START_H As Long = 9
+Private Const STATS_ABS_END_H As Long = 18
+Private Const STATS_ABS_MIN_H As Double = 7
+' Journee entiere : aussi un bloc horaire de 23 h 30 et plus (minutes).
+Private Const STATS_ALLDAY_MIN As Long = 1410
+' Garde-fous d'une analyse : elements lus, duree (ms), saisies de periode.
+Private Const STATS_MAX_ITEMS As Long = 20000
+Private Const STATS_BUDGET_MS As Long = 300000
+Private Const STATS_MAX_TRIES As Long = 3
+' Classeur : organisations listees, colonnes et lignes fixes des feuilles.
+Private Const STATS_MAX_ORGS As Long = 500
+Private Const STATS_SUM_COLS As Long = 8
+Private Const STATS_ORG_COLS As Long = 3
+Private Const STATS_LIST_COLS As Long = 9
+Private Const STATS_ROW_NATURE As Long = 7
+Private Const STATS_ROW_EXCL As Long = 14
+Private Const STATS_ROW_MONTH As Long = 27
+' v13.6 : calendriers proposes au plus ; messageries personnelles
+' regroupees dans le classement des organisations.
+Private Const STATS_MAX_CALS As Long = 15
+Private Const STATS_WEBMAIL As String = "|gmail.com|googlemail.com|outlook.fr|outlook.com|hotmail.fr|hotmail.com|" & _
+    "live.fr|live.com|msn.com|yahoo.fr|yahoo.com|icloud.com|me.com|orange.fr|wanadoo.fr|free.fr|sfr.fr|neuf.fr|" & _
+    "laposte.net|bbox.fr|numericable.fr|gmx.fr|gmx.com|proton.me|protonmail.com|aol.com|"
+' Une seule analyse a la fois.
+Private mStatsRunning As Boolean
+
+'=============================================================================
+' ModVersion - version reellement chargee dans le VBE (modMaintenance).
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+Private Sub SetStatus(ByVal msg As String)
+    On Error Resume Next
+    modCommon.SetStatus MOD_NAME, msg
+    On Error GoTo 0
+End Sub
+
+Private Function AutoCategories() As Variant
+    AutoCategories = Array(modConfig.ExternalMeetingCategory(), modConfig.InternalMeetingCategory())
+End Function
+
+Private Function IsInternalDomain(ByVal domain As String) As Boolean
+    ' Pack v3 (C2) : delegation modSmtp (egalite OU sous-domaine).
+    IsInternalDomain = modSmtp.IsInternalDomain(domain)
+End Function
+
+'=============================================================================
+' Parser tolerant : accepte ',' et ';' comme separateur.
+' Outlook ecrit normalement ", " mais selon les parametres regionaux et les
+' RDV issus d'iCal/Google, on peut trouver "; ".
+'=============================================================================
+Private Function SplitCategories(ByVal cats As String) As Variant
+    If Len(cats) = 0 Then
+        SplitCategories = Array()
+        Exit Function
+    End If
+    
+    Dim normalized As String
+    normalized = Replace(cats, ";", ",")
+    
+    Dim raw() As String
+    raw = Split(normalized, ",")
+    
+    Dim clean() As String
+    ReDim clean(0 To UBound(raw) - LBound(raw))
+    
+    Dim n As Long, i As Long, c As String
+    n = 0
+    For i = LBound(raw) To UBound(raw)
+        c = Trim(raw(i))
+        If Len(c) > 0 Then
+            clean(n) = c
+            n = n + 1
+        End If
+    Next i
+    
+    If n = 0 Then
+        SplitCategories = Array()
+    Else
+        ReDim Preserve clean(0 To n - 1)
+        SplitCategories = clean
+    End If
+End Function
+
+'=============================================================================
+' Comparaison ENSEMBLISTE de deux strings de categories.
+' Ignore : l'ordre des elements, la casse, le separateur (',' vs ';'),
+'          les doublons internes, les espaces autour.
+'
+' C'est LE garde central anti-boucle : meme si Outlook normalise notre
+' ", " en "; " apres le Save, cette fonction renverra True et on ne
+' re-sauvera pas l'item.
+'=============================================================================
+Private Function CategoriesAreEquivalent(ByVal catsA As String, _
+                                            ByVal catsB As String) As Boolean
+    CategoriesAreEquivalent = False
+    
+    Dim arrA As Variant, arrB As Variant
+    arrA = SplitCategories(catsA)
+    arrB = SplitCategories(catsB)
+    
+    Dim setA As Object, setB As Object
+    Set setA = CreateObject("Scripting.Dictionary")
+    Set setB = CreateObject("Scripting.Dictionary")
+    setA.CompareMode = 1   ' vbTextCompare (insensible a la casse)
+    setB.CompareMode = 1
+    
+    Dim i As Long, c As String
+    For i = LBound(arrA) To UBound(arrA)
+        c = CStr(arrA(i))
+        If Len(c) > 0 Then
+            If Not setA.Exists(c) Then setA.Add c, True
+        End If
+    Next i
+    For i = LBound(arrB) To UBound(arrB)
+        c = CStr(arrB(i))
+        If Len(c) > 0 Then
+            If Not setB.Exists(c) Then setB.Add c, True
+        End If
+    Next i
+    
+    If setA.count <> setB.count Then Exit Function
+    
+    Dim k As Variant
+    For Each k In setA.Keys
+        If Not setB.Exists(k) Then Exit Function
+    Next k
+    
+    CategoriesAreEquivalent = True
+End Function
+
+Public Sub ApplyCategory(ByVal appt As Object)
+    ' Garde 1 : reentrance synchrone (Save -> ItemChange dans la meme pile)
+    If bApplyingNow Then
+        modDebugLog.DDebug MOD_NAME, "Skip : reentrance synchrone"
+        Exit Sub
+    End If
+    
+    On Error GoTo ErrH
+    
+    If appt Is Nothing Then Exit Sub
+    If Not (TypeOf appt Is Outlook.AppointmentItem) Then Exit Sub
+    
+    Dim ap As Outlook.AppointmentItem
+    Set ap = appt
+    
+    ' Garde 2 : reentrance asynchrone (Save -> ItemChange poste apres
+    ' depilage). Si on vient de sauver ce meme item, on skippe.
+    If Len(gLastEntryID) > 0 And Len(ap.EntryID) > 0 Then
+        If StrComp(gLastEntryID, ap.EntryID, vbBinaryCompare) = 0 Then
+            If DateDiff("s", gLastSaveAt, Now) < COOLDOWN_SEC Then
+                modDebugLog.DDebug MOD_NAME, _
+                    "Skip : cooldown asynchrone (" & _
+                    DateDiff("s", gLastSaveAt, Now) & "s) sur '" & _
+                    ap.subject & "'"
+                Exit Sub
+            End If
+        End If
+    End If
+    
+    modDebugLog.DTrace MOD_NAME, "ApplyCategory '" & ap.subject & "'"
+    
+    ' --- Opt-out 1 : RDV prive ou confidentiel ---
+    If ap.Sensitivity = olPrivate Or ap.Sensitivity = olConfidential Then
+        modDebugLog.DDebug MOD_NAME, "  Skip : Sensitivity=" & ap.Sensitivity
+        Exit Sub
+    End If
+    
+    ' --- Opt-out 2 : categorie Personnel ---
+    If HasPersonalCategory(ap.Categories) Then
+        modDebugLog.DDebug MOD_NAME, "  Skip : categorie Personnel presente"
+        Exit Sub
+    End If
+    
+    bApplyingNow = True
+    
+    Dim newCat As String
+    newCat = DetermineCategory(ap)
+    
+    Dim currentCats As String
+    currentCats = ap.Categories
+    
+    ' Detection de pollution anterieure (item deja corrompu par le bug
+    ' de boucle des versions precedentes).
+    If IsSaturated(currentCats) Then
+        modDebugLog.DInfo MOD_NAME, "Pollution detectee sur '" & ap.subject & _
+            "' (" & Len(currentCats) & " chars) - nettoyage agressif"
+    End If
+    
+    Dim newCats As String
+    If Len(newCat) = 0 Then
+        newCats = StripAutoCategories(currentCats)
+    Else
+        newCats = ReplaceAutoCategory(currentCats, newCat)
+    End If
+    
+    ' GARDE CENTRAL ANTI-BOUCLE : comparaison ensembliste.
+    ' StrComp ne suffit pas car Outlook re-normalise le separateur ';' / ','
+    ' selon ListSeparator regional, ce qui rendait l'inegalite permanente.
+    If CategoriesAreEquivalent(currentCats, newCats) Then
+        modDebugLog.DTrace MOD_NAME, "  pas de changement (ensembles egaux)"
+        bApplyingNow = False
+        Exit Sub
+    End If
+    
+    ap.Categories = newCats
+    ap.Save
+    
+    ' Memoriser pour la garde asynchrone
+    On Error Resume Next
+    gLastEntryID = ap.EntryID
+    gLastSaveAt = Now
+    On Error GoTo ErrH
+    
+    modDebugLog.DInfo MOD_NAME, "'" & ap.subject & "' : '" & _
+        TruncLog(currentCats) & "' -> '" & newCats & "'"
+    
+    bApplyingNow = False
+    Exit Sub
+
+ErrH:
+    bApplyingNow = False
+    modDebugLog.DError MOD_NAME, "ApplyCategory error " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+'=============================================================================
+' ClearAutoCategory (v13.3) : retire les categories AUTO (reunion interne /
+' externe) d'un RDV devenu creneau personnel, SANS passer par
+' DetermineCategory ni par le cooldown. Appele par
+' modMeetingToAppointment.DemoteIfEmptyMeeting juste apres la conversion
+' reunion -> rendez-vous : la couleur posee quelques instants plus tot
+' (item encore olMeeting) resterait sinon, le cooldown anti-reentrance
+' d'ApplyCategory ecartant l'ItemChange qui suit. Les autres categories
+' (projet, Personnel...) sont conservees. Save fait ici si modification.
+' Renvoie True si l'item a ete modifie. N'echoue jamais vers l'appelant.
+'=============================================================================
+Public Function ClearAutoCategory(ByVal appt As Object) As Boolean
+    ClearAutoCategory = False
+    On Error GoTo ErrH
+
+    If appt Is Nothing Then Exit Function
+    If Not (TypeOf appt Is Outlook.AppointmentItem) Then Exit Function
+
+    Dim ap As Outlook.AppointmentItem
+    Set ap = appt
+
+    Dim currentCats As String
+    currentCats = ap.Categories
+    If Len(currentCats) = 0 Then Exit Function
+
+    Dim newCats As String
+    newCats = StripAutoCategories(currentCats)
+    If CategoriesAreEquivalent(currentCats, newCats) Then Exit Function
+
+    bApplyingNow = True
+    ap.Categories = newCats
+    ap.Save
+    bApplyingNow = False
+
+    On Error Resume Next
+    gLastEntryID = ap.EntryID
+    gLastSaveAt = Now
+    On Error GoTo ErrH
+
+    modDebugLog.DInfo MOD_NAME, "'" & ap.subject & "' : categorie auto retiree " & _
+        "(creneau personnel) : '" & TruncLog(currentCats) & "' -> '" & newCats & "'"
+    ClearAutoCategory = True
+    Exit Function
+
+ErrH:
+    bApplyingNow = False
+    modDebugLog.DError MOD_NAME, "ClearAutoCategory error " & Err.Number & _
+        " - " & Err.Description
+End Function
+
+' Detecte une string 'Categories' ou une meme auto-categorie apparait
+' plusieurs fois (signal de pollution anterieure).
+Private Function IsSaturated(ByVal cats As String) As Boolean
+    IsSaturated = False
+    If Len(cats) = 0 Then Exit Function
+    
+    Dim arr As Variant
+    arr = SplitCategories(cats)
+    If UBound(arr) < LBound(arr) Then Exit Function
+    
+    Dim extCount As Long, intCount As Long, i As Long
+    For i = LBound(arr) To UBound(arr)
+        If StrComp(CStr(arr(i)), modConfig.ExternalMeetingCategory(), vbTextCompare) = 0 Then
+            extCount = extCount + 1
+        ElseIf StrComp(CStr(arr(i)), modConfig.InternalMeetingCategory(), vbTextCompare) = 0 Then
+            intCount = intCount + 1
+        End If
+    Next i
+    
+    If extCount > 1 Or intCount > 1 Then IsSaturated = True
+End Function
+
+' Tronquer une string pour le log (evite d'ecrire un log de 60k chars
+' quand on rencontre un item deja pollue).
+Private Function TruncLog(ByVal s As String) As String
+    Const LIM As Long = 200
+    If Len(s) <= LIM Then
+        TruncLog = s
+    Else
+        TruncLog = Left(s, LIM) & "... [" & Len(s) & " chars tronques]"
+    End If
+End Function
+
+Public Sub ColorRecentItems()
+    ColorRecentItemsCore ASK_CONFIRM:=True, SHOW_FINAL_MSGBOX:=True
+End Sub
+
+'=============================================================================
+' Tag projet sur les RDV recents (parcourt 1er janvier -> aujourd'hui).
+' Popup projet par RDV non-tague, idempotent : ContainsTag deja-fait dans
+' modProjectTag.CheckAssignment evite les re-demandes.
+'=============================================================================
+Public Sub TagRecentItems()
+    TagRecentItemsCore ASK_CONFIRM:=True, SHOW_FINAL_MSGBOX:=True
+End Sub
+
+'=============================================================================
+' Coloration + Tag en sequence. Une seule confirmation au debut, un seul
+' rapport final.
+'=============================================================================
+Public Sub ColorAndTagRecentItems()
+    Dim cutoff As Date
+    cutoff = DateSerial(Year(Now), 1, 1)
+    
+    Dim confirmation As VbMsgBoxResult
+    confirmation = MsgBox( _
+        T("Coloration + tag projet des RDV depuis ", "Color + project-tag appointments since ") & _
+        Format(cutoff, "dd/mm/yyyy") & " ?" & vbCrLf & vbCrLf & _
+        T("1) Coloration (Interne / Externe) - silencieux.", "1) Coloring (Internal / External) - silent.") & vbCrLf & _
+        T("2) Tag projet - recherche du projet pour chaque RDV non tagu~e", "2) Project tag - project search for each untagged appointment") & vbCrLf & _
+        T("   (Annuler = passer ; taper STOP = arr~xter le lot).", "   (Cancel = skip; type STOP = end the batch).") & vbCrLf & vbCrLf & _
+        T("Les RDV avec la cat~egorie 'Personnel' sont pr~eserv~es.", "Appointments with the 'Personnel' category are preserved.") & vbCrLf & _
+        T("Les RDV r~ecurrents ne sont pas modifi~es.", "Recurring appointments are not modified."), _
+        vbYesNo + vbQuestion, T("Colorer + Taguer RDV r~ecents", "Color + tag recent appointments"))
+    If confirmation <> vbYes Then Exit Sub
+    
+    modDebugLog.DInfo MOD_NAME, "Batch ColorAndTagRecentItems demarre"
+    
+    ColorRecentItemsCore ASK_CONFIRM:=False, SHOW_FINAL_MSGBOX:=False
+    TagRecentItemsCore ASK_CONFIRM:=False, SHOW_FINAL_MSGBOX:=True
+End Sub
+
+'=============================================================================
+' Implementation interne de la coloration. Parametres :
+'   ASK_CONFIRM       : afficher la MsgBox de confirmation initiale
+'   SHOW_FINAL_MSGBOX : afficher le rapport en fin de traitement
+' Le combo (False, False) sert quand on chaine avec un autre batch.
+'
+' Pendant la boucle : ThisOutlookSession.SuspendCalendarEvents = True
+' bloque les ItemChange async declenches par les Save. Sans ca, chaque
+' RDV non-tague declencherait une popup projet via modProjectTag.
+'=============================================================================
+Private Sub ColorRecentItemsCore(ByVal ASK_CONFIRM As Boolean, _
+                                     ByVal SHOW_FINAL_MSGBOX As Boolean)
+    On Error GoTo ErrH
+    
+    Dim cutoff As Date
+    cutoff = DateSerial(Year(Now), 1, 1)
+    
+    If ASK_CONFIRM Then
+        Dim confirmation As VbMsgBoxResult
+        confirmation = MsgBox( _
+            T("Coloration auto des RDV ~a partir du ", "Auto-color appointments from ") & _
+            Format(cutoff, "dd/mm/yyyy") & T(" (d~ebut d'ann~ee) ?", " (start of year)?") & vbCrLf & vbCrLf & _
+            T("Les RDV avec la cat~egorie 'Personnel' sont pr~eserv~es.", "Appointments with the 'Personnel' category are preserved.") & vbCrLf & _
+            T("Les RDV r~ecurrents ne sont pas modifi~es.", "Recurring appointments are not modified.") & vbCrLf & vbCrLf & _
+            T("Note : la coloration ne declenche PAS le tag projet.", "Note: coloring does NOT trigger project tagging.") & vbCrLf & _
+            T("Pour tagger, utiliser 'Taguer RDV r~ecents'.", "To tag, use 'Tag recent appointments'."), _
+            vbYesNo + vbQuestion, T("Colorer RDV r~ecents", "Color recent appointments"))
+        If confirmation <> vbYes Then Exit Sub
+    End If
+    
+    modDebugLog.DInfo MOD_NAME, "Batch ColorRecentItems depuis " & _
+        Format(cutoff, "dd/mm/yyyy")
+    
+    ' Suspendre les events calendar pendant la boucle pour empecher
+    ' modProjectTag.CheckReTag de tourner sur chaque Save.
+    ThisOutlookSession.SuspendCalendarEvents = True
+    
+    Dim calFolder As Outlook.folder
+    Set calFolder = Application.Session.GetDefaultFolder(olFolderCalendar)
+    
+    Dim items As Outlook.items
+    Set items = calFolder.items
+    items.Sort "[Start]"
+    items.IncludeRecurrences = False
+    
+    Dim dasl As String
+    dasl = "[Start] >= '" & modCommon.FormatDaslDate(cutoff) & "'"
+    
+    Dim filtered As Outlook.items
+    Set filtered = items.Restrict(dasl)
+    
+    Dim total As Long
+    total = filtered.count
+    
+    SetStatus T("Coloration en cours : ", "Coloring: ") & total & T(" RDV a examiner...", " appointments to examine...")
+    
+    Dim modifiedCount As Long, skippedCount As Long, errs As Long
+    Dim i As Long
+    Dim itm As Object
+    Dim ap As Outlook.AppointmentItem
+    Dim catsBefore As String
+    
+    For i = 1 To total
+        DoEvents
+        On Error Resume Next
+        Set itm = filtered.Item(i)
+        On Error GoTo ErrH
+        
+        If itm Is Nothing Then GoTo Continue
+        If Not (TypeOf itm Is Outlook.AppointmentItem) Then GoTo Continue
+        
+        Set ap = itm
+        
+        If ap.IsRecurring Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If IsTechnical(ap) Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If ap.Sensitivity = olPrivate Or ap.Sensitivity = olConfidential Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If HasPersonalCategory(ap.Categories) Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        
+        catsBefore = ap.Categories
+        
+        On Error Resume Next
+        ApplyCategory ap
+        If Err.Number = 0 Then
+            If Not CategoriesAreEquivalent(catsBefore, ap.Categories) Then
+                modifiedCount = modifiedCount + 1
+            End If
+        Else
+            errs = errs + 1
+            Err.Clear
+        End If
+        On Error GoTo ErrH
+        
+        If i Mod 50 = 0 Then
+            SetStatus T("Coloration : ", "Coloring: ") & i & "/" & total & _
+                      " (" & modifiedCount & T(" modifi~es)", " modified)")
+        End If
+        
+Continue:
+    Next i
+    
+    ' Restaurer le flag - critique meme en cas d'erreur (gere par ErrH)
+    ThisOutlookSession.SuspendCalendarEvents = False
+    SetStatus ""
+    
+    modDebugLog.DInfo MOD_NAME, "Batch Coloration termine : " & modifiedCount & _
+        " modifies, " & skippedCount & " ignores, " & errs & " erreurs"
+    
+    If SHOW_FINAL_MSGBOX Then
+        MsgBox T("Coloration termin~ee.", "Coloring complete.") & vbCrLf & vbCrLf & _
+               T("RDV examin~es : ", "Appointments examined: ") & total & vbCrLf & _
+               T("RDV modifi~es : ", "Appointments modified: ") & modifiedCount & vbCrLf & _
+               T("RDV ignor~es  : ", "Appointments skipped:  ") & skippedCount & vbCrLf & _
+               T("Erreurs      : ", "Errors:                ") & errs, _
+               vbInformation, T("Colorer RDV r~ecents", "Color recent appointments")
+    End If
+    Exit Sub
+
+ErrH:
+    ' Restauration imperative meme en erreur, sinon les events restent
+    ' suspendus pour le reste de la session Outlook.
+    ' v13.8 : On Error Resume Next efface Err -> cause gardee avant.
+    Dim errTxt As String
+    errTxt = Err.Number & " - " & Err.Description
+    On Error Resume Next
+    ThisOutlookSession.SuspendCalendarEvents = False
+    SetStatus ""
+    modDebugLog.DError MOD_NAME, "ColorRecentItems error " & errTxt
+    MsgBox T("Erreur : ", "Error: ") & errTxt, _
+           vbExclamation, T("Colorer RDV r~ecents", "Color recent appointments")
+End Sub
+
+'=============================================================================
+' Implementation interne du tag projet en batch. Parametres identiques a
+' ColorRecentItemsCore.
+'
+' Note : les events ne sont PAS suspendus, parce que CheckAssignment
+' est volontairement interactif. La popup projet est attendue ici.
+' Cependant, on positionne un garde anti-reentree pour eviter les re-entries
+' croisees avec modMeetingColor.ApplyCategory qui sauverait l'item
+' et reposterait un ItemChange (ce qui ne ferait pas de mal mais ajouterait
+' du bruit dans la pile).
+'=============================================================================
+Private Sub TagRecentItemsCore(ByVal ASK_CONFIRM As Boolean, _
+                                    ByVal SHOW_FINAL_MSGBOX As Boolean)
+    On Error GoTo ErrH
+    
+    Dim cutoff As Date
+    cutoff = DateSerial(Year(Now), 1, 1)
+    
+    If ASK_CONFIRM Then
+        Dim confirmation As VbMsgBoxResult
+        confirmation = MsgBox( _
+            T("Tag projet sur les RDV depuis ", "Project tag on appointments since ") & _
+            Format(cutoff, "dd/mm/yyyy") & T(" (d~ebut d'ann~ee) ?", " (start of year)?") & vbCrLf & vbCrLf & _
+            T("La recherche du projet s'ouvrira pour chaque RDV non tagu~e.", "The project search will open for each untagged appointment.") & vbCrLf & _
+            T("Annuler = passer au RDV suivant ; taper STOP = arr~xter le lot.", "Cancel = skip to the next appointment; type STOP = end the batch.") & vbCrLf & vbCrLf & _
+            T("Les RDV d~ej~a tagu~es, r~ecurrents, priv~es ou Personnel", "Appointments already tagged, recurring, private or Personnel") & vbCrLf & _
+            T("sont ignor~es automatiquement.", "are skipped automatically."), _
+            vbYesNo + vbQuestion, T("Taguer RDV r~ecents", "Tag recent appointments"))
+        If confirmation <> vbYes Then Exit Sub
+    End If
+    
+    modDebugLog.DInfo MOD_NAME, "Batch TagRecentItems depuis " & _
+        Format(cutoff, "dd/mm/yyyy")
+    
+    Dim calFolder As Outlook.folder
+    Set calFolder = Application.Session.GetDefaultFolder(olFolderCalendar)
+    
+    Dim items As Outlook.items
+    Set items = calFolder.items
+    items.Sort "[Start]"
+    items.IncludeRecurrences = False
+    
+    Dim dasl As String
+    dasl = "[Start] >= '" & modCommon.FormatDaslDate(cutoff) & "'"
+    
+    Dim filtered As Outlook.items
+    Set filtered = items.Restrict(dasl)
+    
+    Dim total As Long
+    total = filtered.count
+    
+    SetStatus T("Tag en cours : ", "Tagging: ") & total & T(" RDV a examiner...", " appointments to examine...")
+    
+    Dim taggedCount As Long, skippedCount As Long, errs As Long, refusedCount As Long
+    Dim i As Long
+    Dim itm As Object
+    Dim ap As Outlook.AppointmentItem
+    Dim subjBefore As String
+    Dim stoppedByUser As Boolean
+    stoppedByUser = False
+    
+    For i = 1 To total
+        DoEvents
+        On Error Resume Next
+        Set itm = filtered.Item(i)
+        On Error GoTo ErrH
+        
+        If itm Is Nothing Then GoTo Continue
+        If Not (TypeOf itm Is Outlook.AppointmentItem) Then GoTo Continue
+        
+        Set ap = itm
+        
+        ' Filtres analogues a CheckAssignment, sauf qu'on traque ici
+        ' aussi les recurrents (le master apparait, mais on ne touche pas)
+        If ap.IsRecurring Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If ap.AllDayEvent Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If ap.Sensitivity = olPrivate Or ap.Sensitivity = olConfidential Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If modConfig.ContainsPersonalCategory(ap.Categories) Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        
+        subjBefore = ap.subject
+        
+        On Error Resume Next
+        Dim tagged As Boolean
+        tagged = False
+        ' v13.4 (F6-10) : mode lot - la recherche s'ouvre directement (plus
+        ' de question Oui/Non) ; Annuler = passer, STOP = fin du lot.
+        tagged = modProjectTag.CheckAssignment(ap, True)
+        If Err.Number <> 0 Then
+            errs = errs + 1
+            modDebugLog.DError MOD_NAME, "CheckAssignment '" & _
+                Left(subjBefore, 60) & "' err " & Err.Number & " - " & Err.Description
+            Err.Clear
+        ElseIf modProjectTag.BatchStopRequested() Then
+            stoppedByUser = True
+        Else
+            If tagged Then
+                taggedCount = taggedCount + 1
+            Else
+                ' CheckAssignment renvoie False soit si deja tague,
+                ' soit si l'utilisateur a annule la recherche. Pour
+                ' distinguer, on regarde si le sujet a change.
+                If StrComp(ap.subject, subjBefore, vbBinaryCompare) = 0 Then
+                    ' Sujet inchange : soit deja tague, soit refus
+                    If InStr(ap.subject, "[") > 0 Then
+                        skippedCount = skippedCount + 1
+                    Else
+                        refusedCount = refusedCount + 1
+                    End If
+                Else
+                    taggedCount = taggedCount + 1
+                End If
+            End If
+        End If
+        On Error GoTo ErrH
+        
+        If stoppedByUser Then
+            modDebugLog.DInfo MOD_NAME, "Batch Tag arrete par l'utilisateur (STOP) au RDV " & _
+                i & "/" & total
+            Exit For
+        End If
+
+        If i Mod 50 = 0 Then
+            SetStatus T("Tag : ", "Tag: ") & i & "/" & total & " (" & taggedCount & T(" tagu~es)", " tagged)")
+        End If
+        
+Continue:
+    Next i
+    
+    SetStatus ""
+    
+    modDebugLog.DInfo MOD_NAME, "Batch Tag termine : " & taggedCount & _
+        " tagues, " & refusedCount & " passes, " & skippedCount & " ignores, " & _
+        errs & " erreurs" & IIf(stoppedByUser, " (arrete par STOP)", "")
+    
+    If SHOW_FINAL_MSGBOX Then
+        Dim headLine As String
+        If stoppedByUser Then
+            headLine = T("Tag arr~xt~e (STOP).", "Tagging stopped (STOP).")
+        Else
+            headLine = T("Tag termin~e.", "Tagging complete.")
+        End If
+        MsgBox headLine & vbCrLf & vbCrLf & _
+               T("RDV examin~es : ", "Appointments examined: ") & total & vbCrLf & _
+               T("RDV tagu~es   : ", "Appointments tagged:   ") & taggedCount & vbCrLf & _
+               T("Pass~es       : ", "Skipped (Cancel):      ") & refusedCount & vbCrLf & _
+               T("RDV ignor~es  : ", "Appointments skipped:  ") & skippedCount & vbCrLf & _
+               T("Erreurs      : ", "Errors:                ") & errs, _
+               vbInformation, T("Taguer RDV r~ecents", "Tag recent appointments")
+    End If
+    Exit Sub
+
+ErrH:
+    SetStatus ""
+    modDebugLog.DError MOD_NAME, "TagRecentItems error " & Err.Number & _
+        " - " & Err.Description
+    MsgBox T("Erreur : ", "Error: ") & Err.Number & " - " & Err.Description, _
+           vbExclamation, T("Taguer RDV r~ecents", "Tag recent appointments")
+End Sub
+
+Public Sub DiagnoseSelectedItem()
+    Dim exp As Outlook.Explorer
+    Set exp = Application.ActiveExplorer
+    If exp Is Nothing Then
+        MsgBox T("Pas d'Explorer actif.", "No active Explorer."), vbExclamation
+        Exit Sub
+    End If
+    If exp.Selection.count = 0 Then
+        MsgBox T("Aucun RDV s~electionn~e.", "No appointment selected."), vbExclamation
+        Exit Sub
+    End If
+    
+    Dim itm As Object
+    Set itm = exp.Selection.Item(1)
+    If Not (TypeOf itm Is Outlook.AppointmentItem) Then
+        MsgBox T("L'~el~ement s~electionn~e n'est pas un RDV.", "The selected item is not an appointment."), vbExclamation
+        Exit Sub
+    End If
+    
+    Dim ap As Outlook.AppointmentItem
+    Set ap = itm
+    
+    ' Force niveau INFO au minimum pour ce diagnostic unitaire
+    Dim oldLevel As Long
+    oldLevel = modDebugLog.GlobalLevel
+    If oldLevel < modDebugLog.LOG_INFO Then
+        modDebugLog.SetGlobalLevel modDebugLog.LOG_INFO
+    End If
+    
+    modDebugLog.DInfo MOD_NAME, String(60, "=")
+    modDebugLog.DInfo MOD_NAME, "DIAGNOSTIC : " & ap.subject
+    modDebugLog.DInfo MOD_NAME, "  Start=" & Format(ap.Start, "dd/mm/yyyy hh:nn") & _
+        " Organizer='" & ap.Organizer & "' Recipients=" & ap.Recipients.count
+    modDebugLog.DInfo MOD_NAME, "  MeetingStatus=" & ap.MeetingStatus & _
+        " Sensitivity=" & ap.Sensitivity & " Categories='" & _
+        TruncLog(ap.Categories) & "'"
+    modDebugLog.DInfo MOD_NAME, "  modConfig.InternalDomains()=" & modConfig.InternalDomains()
+    
+    Dim mySMTP As String
+    mySMTP = GetCurrentUserSmtp()
+    modDebugLog.DInfo MOD_NAME, "  CurrentUser SMTP='" & mySMTP & "'"
+    
+    Dim rcp As Outlook.Recipient
+    Dim idx As Long
+    idx = 0
+    For Each rcp In ap.Recipients
+        idx = idx + 1
+        Dim smtp As String, domain As String, userType As String, internal As Boolean
+        smtp = GetSmtpAddress(rcp)
+        domain = ExtractDomain(smtp)
+        userType = GetAddressEntryTypeName(rcp)
+        internal = Len(domain) = 0 Or IsInternalDomain(domain)
+        modDebugLog.DInfo MOD_NAME, "  [" & idx & "] " & rcp.name & _
+            " addr='" & rcp.Address & "' smtp='" & smtp & "' dom='" & _
+            domain & "' type=" & userType & " interne=" & internal
+    Next rcp
+    
+    Dim verdict As String
+    verdict = DetermineCategory(ap)
+    modDebugLog.DInfo MOD_NAME, "  VERDICT : " & _
+        IIf(Len(verdict) = 0, "(aucune - solo)", verdict)
+    modDebugLog.DInfo MOD_NAME, String(60, "=")
+    
+    ' Restaurer niveau precedent
+    modDebugLog.SetGlobalLevel oldLevel
+    
+    MsgBox T("Diagnostic ~ecrit dans :", "Diagnostic written to:") & vbCrLf & _
+           modDebugLog.LogFilePath() & vbCrLf & vbCrLf & _
+           T("Verdict : ", "Verdict: ") & IIf(Len(verdict) = 0, T("(aucune - solo)", "(none - solo)"), verdict), _
+           vbInformation, T("Diagnostic RDV", "Appointment diagnostic")
+End Sub
+
+'=============================================================================
+' Utilitaire pour nettoyer un RDV pollue sans retrigger la logique d'auto-tag.
+' Selectionner le RDV dans le calendrier, lancer la macro, elle dedoublonne
+' les categories.
+'=============================================================================
+Public Sub CleanSelectedItem()
+    On Error GoTo ErrH
+    
+    Dim exp As Outlook.Explorer
+    Set exp = Application.ActiveExplorer
+    If exp Is Nothing Then
+        MsgBox T("Pas d'Explorer actif.", "No active Explorer."), vbExclamation
+        Exit Sub
+    End If
+    If exp.Selection.count = 0 Then
+        MsgBox T("Aucun RDV s~electionn~e.", "No appointment selected."), vbExclamation
+        Exit Sub
+    End If
+    
+    Dim itm As Object
+    Set itm = exp.Selection.Item(1)
+    If Not (TypeOf itm Is Outlook.AppointmentItem) Then
+        MsgBox T("L'~el~ement s~electionn~e n'est pas un RDV.", "The selected item is not an appointment."), vbExclamation
+        Exit Sub
+    End If
+    
+    Dim ap As Outlook.AppointmentItem
+    Set ap = itm
+    
+    Dim catsBefore As String
+    catsBefore = ap.Categories
+    
+    ' Deduplication complete
+    Dim arr As Variant
+    arr = SplitCategories(catsBefore)
+    
+    Dim seen As Object
+    Set seen = CreateObject("Scripting.Dictionary")
+    seen.CompareMode = 1  ' vbTextCompare
+    
+    Dim newCats As String
+    Dim i As Long, c As String
+    For i = LBound(arr) To UBound(arr)
+        c = CStr(arr(i))
+        If Not seen.Exists(c) Then
+            seen.Add c, True
+            If Len(newCats) > 0 Then newCats = newCats & ", "
+            newCats = newCats & c
+        End If
+    Next i
+    
+    ' Activer les deux gardes pour eviter que l'event Change ne retrigge
+    bApplyingNow = True
+    ap.Categories = newCats
+    ap.Save
+    On Error Resume Next
+    gLastEntryID = ap.EntryID
+    gLastSaveAt = Now
+    On Error GoTo ErrH
+    bApplyingNow = False
+    
+    modDebugLog.DInfo MOD_NAME, "NettoyerRDV '" & ap.subject & _
+        "' : " & Len(catsBefore) & " chars -> " & Len(newCats) & " chars"
+    
+    ' MSGLOOP-OK : la boite n'affiche que des longueurs (Len), pas la liste.
+    MsgBox T("RDV nettoy~e.", "Appointment cleaned.") & vbCrLf & vbCrLf & _
+           T("Avant : ", "Before: ") & Len(catsBefore) & T(" caract~fres", " characters") & vbCrLf & _
+           T("Apr~fs : ", "After:  ") & Len(newCats) & T(" caract~fres", " characters") & vbCrLf & vbCrLf & _
+           T("Cat~egories : ", "Categories: ") & newCats, _
+           vbInformation, T("Nettoyer RDV", "Clean appointment")
+    Exit Sub
+
+ErrH:
+    bApplyingNow = False
+    modDebugLog.DError MOD_NAME, "CleanSelectedItem error " & _
+        Err.Number & " - " & Err.Description
+    MsgBox T("Erreur : ", "Error: ") & Err.Number & " - " & Err.Description, _
+           vbExclamation, T("Nettoyer RDV", "Clean appointment")
+End Sub
+
+Private Function DetermineCategory(ByVal a As Outlook.AppointmentItem) As String
+    Dim participantCount As Long
+    Dim externalCount As Long
+    Dim rcp As Outlook.Recipient
+    Dim smtp As String, domain As String
+    
+    Dim mySMTP As String
+    mySMTP = GetCurrentUserSmtp()
+    
+    ' v13.3 : un RENDEZ-VOUS (olNonMeeting) dont je suis l'organisateur (ou
+    ' sans organisateur) est un creneau personnel : aucune couleur auto,
+    ' quel que soit l'etat residuel de Recipients (une reunion videe de ses
+    ' invites puis convertie garde parfois l'organisateur en destinataire).
+    ' Un RDV transfere par un tiers (Organizer externe) reste evalue.
+    If IsOwnPlainAppointment(a, mySMTP) Then
+        modDebugLog.DDebug MOD_NAME, "  Decision : rendez-vous personnel " & _
+            "(olNonMeeting, organisateur = moi) -> aucune"
+        DetermineCategory = ""
+        Exit Function
+    End If
+    
+    participantCount = 0
+    externalCount = 0
+    
+    ' Dictionnaire des SMTP deja vus cote Recipients, pour eviter de
+    ' compter l'organisateur deux fois s'il figure aussi en destinataire.
+    Dim vus As Object
+    Set vus = CreateObject("Scripting.Dictionary")
+    vus.CompareMode = 1  ' vbTextCompare
+
+    For Each rcp In a.Recipients
+        participantCount = participantCount + 1
+        smtp = GetSmtpAddress(rcp)
+        domain = ExtractDomain(smtp)
+        
+        If Len(smtp) > 0 Then
+            If Not vus.Exists(smtp) Then vus.Add smtp, True
+        End If
+        
+        If Len(domain) > 0 Then
+            If Not IsInternalDomain(domain) Then
+                externalCount = externalCount + 1
+                modDebugLog.DTrace MOD_NAME, "    EXTERNE : '" & rcp.name & _
+                    "' @ " & domain
+            End If
+        End If
+    Next rcp
+    
+    ' --- Organisateur ---
+    ' L'Organizer n'est PAS dans Recipients. Sur un RDV transfere, il
+    ' est souvent le seul externe (organisateur externe, forward interne).
+    ' On le resout en SMTP et on le compte comme participant externe si
+    ' son domaine n'est pas interne et qu'il n'est ni l'utilisateur
+    ' courant ni un destinataire deja compte.
+    Dim orgSmtp As String
+    orgSmtp = GetOrganizerSmtp(a)
+    If Len(orgSmtp) > 0 Then
+        Dim orgDomain As String
+        orgDomain = ExtractDomain(orgSmtp)
+        Dim orgIsMe As Boolean
+        orgIsMe = (StrComp(orgSmtp, mySMTP, vbTextCompare) = 0)
+        
+        If Not orgIsMe And Not vus.Exists(orgSmtp) Then
+            participantCount = participantCount + 1
+            If Len(orgDomain) > 0 Then
+                If Not IsInternalDomain(orgDomain) Then
+                    externalCount = externalCount + 1
+                    modDebugLog.DTrace MOD_NAME, "    EXTERNE (organisateur) : '" & _
+                        a.Organizer & "' @ " & orgDomain
+                End If
+            End If
+        End If
+    End If
+    
+    If participantCount = 0 Then
+        DetermineCategory = ""
+        Exit Function
+    End If
+    
+    If participantCount = 1 Then
+        If a.Recipients.count = 1 Then
+            Dim only As Outlook.Recipient
+            Set only = a.Recipients(1)
+            If IsMe(only, mySMTP) Then
+                DetermineCategory = ""
+                Exit Function
+            End If
+        End If
+    End If
+    
+    If externalCount > 0 Then
+        DetermineCategory = modConfig.ExternalMeetingCategory()
+    Else
+        DetermineCategory = modConfig.InternalMeetingCategory()
+    End If
+    
+    modDebugLog.DDebug MOD_NAME, "  Decision : nbParticipants=" & _
+        participantCount & " nbExternes=" & externalCount & " -> '" & _
+        DetermineCategory & "'"
+End Function
+
+'=============================================================================
+' IsOwnPlainAppointment (v13.3) : True si l'item est un RENDEZ-VOUS
+' (MeetingStatus = olNonMeeting) dont l'organisateur est vide, porte mon nom
+' d'affichage, ou se resout en mon adresse SMTP. Un RDV transfere par un
+' tiers (organisateur externe) renvoie False et reste evalue normalement.
+'=============================================================================
+Private Function IsOwnPlainAppointment(ByVal a As Outlook.AppointmentItem, _
+                                       ByVal mySMTP As String) As Boolean
+    IsOwnPlainAppointment = False
+    On Error GoTo Done
+    
+    If a.MeetingStatus <> olNonMeeting Then Exit Function
+    
+    Dim orgName As String
+    orgName = CStr(a.Organizer)
+    If Len(Trim$(orgName)) = 0 Then
+        IsOwnPlainAppointment = True
+        Exit Function
+    End If
+    
+    Dim myName As String
+    myName = CStr(Application.Session.CurrentUser.name)
+    If Len(myName) > 0 Then
+        If StrComp(orgName, myName, vbTextCompare) = 0 Then
+            IsOwnPlainAppointment = True
+            Exit Function
+        End If
+    End If
+    
+    Dim orgSmtp As String
+    orgSmtp = GetOrganizerSmtp(a)
+    If Len(orgSmtp) > 0 And Len(mySMTP) > 0 Then
+        If StrComp(orgSmtp, mySMTP, vbTextCompare) = 0 Then IsOwnPlainAppointment = True
+    End If
+Done:
+End Function
+
+Private Function IsMe(ByVal rcp As Outlook.Recipient, _
+                        ByVal mySMTP As String) As Boolean
+    IsMe = False
+    On Error GoTo Done
+    
+    Dim rcpSMTP As String
+    rcpSMTP = GetSmtpAddress(rcp)
+    
+    If Len(mySMTP) > 0 And Len(rcpSMTP) > 0 Then
+        If StrComp(rcpSMTP, mySMTP, vbTextCompare) = 0 Then
+            IsMe = True
+            Exit Function
+        End If
+    End If
+    
+    Dim myName As String
+    myName = Application.Session.CurrentUser.name
+    If Len(myName) > 0 Then
+        If StrComp(rcp.name, myName, vbTextCompare) = 0 Then
+            IsMe = True
+        End If
+    End If
+Done:
+End Function
+
+Private Function GetCurrentUserSmtp() As String
+    ' Pack v3 (C2/B8) : identite mise en cache par modSmtp.
+    GetCurrentUserSmtp = modSmtp.MySmtp()
+End Function
+
+'=============================================================================
+' Resout l'organisateur d'un RDV en adresse SMTP. Best-effort :
+'   1) a.Organizer est un nom d'affichage, pas une adresse.
+'   2) On tente Session.CreateRecipient(Organizer).Resolve puis SMTP.
+'   3) Repli : si l'organisateur figure dans Recipients sous le meme nom,
+'      on recupere son adresse depuis ce Recipient.
+' Renvoie "" si non resolu (RDV ancien, organisateur hors GAL) : dans ce
+' cas DetermineCategory retombe sur le comportement Recipients-only.
+'=============================================================================
+Private Function GetOrganizerSmtp(ByVal a As Outlook.AppointmentItem) As String
+    ' Pack v3 (C2) : chaine de resolution unifiee (PR_SENT_REPRESENTING_SMTP,
+    ' GetOrganizer, CreateRecipient(Organizer), Recipients par nom), cachee.
+    GetOrganizerSmtp = modSmtp.OrganizerSmtp(a)
+End Function
+
+Private Function GetSmtpAddress(ByVal rcp As Outlook.Recipient) As String
+    ' Pack v3 (C2/B8) : resolution + cache par adresse (modSmtp).
+    GetSmtpAddress = modSmtp.RecipientSmtp(rcp)
+End Function
+
+Private Function GetAddressEntryTypeName(ByVal rcp As Outlook.Recipient) As String
+    GetAddressEntryTypeName = "(inconnu)"
+    On Error GoTo Done
+    If rcp.AddressEntry Is Nothing Then Exit Function
+    
+    Select Case rcp.AddressEntry.AddressEntryUserType
+        Case olExchangeUserAddressEntry: GetAddressEntryTypeName = "ExchangeUser"
+        Case olExchangeRemoteUserAddressEntry: GetAddressEntryTypeName = "ExchangeRemoteUser"
+        Case olExchangeDistributionListAddressEntry: GetAddressEntryTypeName = "ExchangeDL"
+        Case olExchangePublicFolderAddressEntry: GetAddressEntryTypeName = "ExchangePF"
+        Case olOutlookContactAddressEntry: GetAddressEntryTypeName = "OutlookContact"
+        Case olOutlookDistributionListAddressEntry: GetAddressEntryTypeName = "OutlookDL"
+        Case olSmtpAddressEntry: GetAddressEntryTypeName = "Smtp"
+        Case olLdapAddressEntry: GetAddressEntryTypeName = "Ldap"
+        Case olOtherAddressEntry: GetAddressEntryTypeName = "Other"
+        Case Else: GetAddressEntryTypeName = "T" & rcp.AddressEntry.AddressEntryUserType
+    End Select
+Done:
+End Function
+
+Private Function ExtractDomain(ByVal smtp As String) As String
+    ExtractDomain = modSmtp.ExtractDomain(smtp)
+End Function
+
+Private Function HasPersonalCategory(ByVal cats As String) As Boolean
+    ' Pack v3 (C10) : nom de categorie configurable (PersonalCategory /
+    ' PersonalCategoryAlt), test centralise dans modConfig.
+    HasPersonalCategory = modConfig.ContainsPersonalCategory(cats)
+End Function
+
+Private Function IsAutoCategory(ByVal c As String) As Boolean
+    IsAutoCategory = False
+    Dim autoList As Variant
+    autoList = AutoCategories()
+    Dim j As Long
+    For j = LBound(autoList) To UBound(autoList)
+        If StrComp(c, CStr(autoList(j)), vbTextCompare) = 0 Then
+            IsAutoCategory = True
+            Exit Function
+        End If
+    Next j
+End Function
+
+Private Function StripAutoCategories(ByVal cats As String) As String
+    StripAutoCategories = ""
+    If Len(cats) = 0 Then Exit Function
+    
+    Dim arr As Variant
+    arr = SplitCategories(cats)
+    Dim result As String
+    Dim i As Long, c As String
+    
+    ' Deduplication implicite : on ne conserve qu'une seule occurrence par cat
+    Dim seen As Object
+    Set seen = CreateObject("Scripting.Dictionary")
+    seen.CompareMode = 1  ' vbTextCompare
+    
+    result = ""
+    For i = LBound(arr) To UBound(arr)
+        c = CStr(arr(i))
+        If Len(c) > 0 Then
+            If Not IsAutoCategory(c) Then
+                If Not seen.Exists(c) Then
+                    seen.Add c, True
+                    If Len(result) > 0 Then result = result & ", "
+                    result = result & c
+                End If
+            End If
+        End If
+    Next i
+    StripAutoCategories = result
+End Function
+
+Private Function ReplaceAutoCategory(ByVal cats As String, _
+                                     ByVal newCat As String) As String
+    Dim result As String
+    result = StripAutoCategories(cats)
+    If Len(result) > 0 Then result = result & ", "
+    result = result & newCat
+    ReplaceAutoCategory = result
+End Function
+
+Private Function IsTechnical(ByVal a As Outlook.AppointmentItem) As Boolean
+    IsTechnical = False
+    If InStr(1, a.subject, "QuickMove_", vbTextCompare) > 0 Then
+        IsTechnical = True
+        Exit Function
+    End If
+    If InStr(1, a.Categories, "QuickMove", vbTextCompare) > 0 Then
+        IsTechnical = True
+    End If
+End Function
+
+'=============================================================================
+' RATTRAPAGE POST-STARTUP
+'=============================================================================
+' Probleme adresse :
+'   Quand Outlook PC est ferme et qu'on accepte une invitation sur iOS,
+'   la synchro initiale OST au prochain demarrage recupere le RDV deja
+'   accepte SANS declencher ItemAdd ni ItemChange. WithEvents ne voit
+'   que les modifs post-startup. Resultat : la coloration auto n'est
+'   jamais appliquee.
+'
+' Solution :
+'   Scanner les RDV recents [J-7 ; J+14] au demarrage et appliquer
+'   ApplyCategory sur ceux qui n'ont aucune categorie auto.
+'   Idempotent grace a CategoriesAreEquivalent.
+'
+' Branchement (11/2026, F6-18 : Application.OnTime n'existe pas dans
+' Outlook) : differe modDefer, cle "CatchUpColor", arme par
+' ThisOutlookSession (ArmStartupTasks) a +15 s, sauf redemarrage rapide.
+'   Le delai de 15s laisse la synchro initiale finir avant le scan.
+'
+' Filtre rapide IsAutoCategorise() : on ne perd pas de temps a recharger
+' les Recipients d'un RDV deja correctement categorise.
+'=============================================================================
+
+Public Sub CatchUpUncolored_OnTime()
+    ' Cible sans parametre du differe modDefer "CatchUpColor" (le nom
+    ' "_OnTime" date de l'epoque Application.OnTime, absent d'Outlook).
+    On Error Resume Next
+    CatchUpUncolored 7, 14
+End Sub
+
+Public Sub CatchUpUncolored(ByVal joursArriere As Long, _
+                                  ByVal daysBack As Long)
+    On Error GoTo ErrH
+    
+    Dim dStart As Date, dEnd As Date
+    dStart = DateAdd("d", -Abs(joursArriere), Date)
+    dEnd = DateAdd("d", Abs(daysBack) + 1, Date)
+    
+    modDebugLog.DInfo MOD_NAME, "Rattrapage RDV non-colores [" & _
+        Format(dStart, "dd/mm/yyyy") & " ; " & _
+        Format(dEnd, "dd/mm/yyyy") & "]"
+    
+    ' Suspendre les events calendar pendant la boucle (cf. ColorRecentItems).
+    ' Sans ca, chaque RDV recolore declencherait une popup projet au demarrage.
+    ThisOutlookSession.SuspendCalendarEvents = True
+    
+    Dim calFolder As Outlook.folder
+    Set calFolder = Application.Session.GetDefaultFolder(olFolderCalendar)
+    
+    Dim items As Outlook.items
+    Set items = calFolder.items
+    items.Sort "[Start]"
+    items.IncludeRecurrences = False
+    
+    ' Filtre DASL : date construite a la main (modCommon.FormatDaslDate,
+    ' v13.1) - les jetons / et : de Format() suivent les reglages
+    ' regionaux Windows.
+    Dim dasl As String
+    dasl = "[Start] >= '" & modCommon.FormatDaslDate(dStart) & _
+           "' AND [Start] < '" & modCommon.FormatDaslDate(dEnd) & "'"
+    
+    Dim filtered As Outlook.items
+    Set filtered = items.Restrict(dasl)
+    
+    Dim total As Long, examinedCount As Long
+    Dim modifiedCount As Long, alreadyOkCount As Long, skippedCount As Long, errs As Long
+    total = filtered.count
+    
+    Dim i As Long
+    Dim itm As Object
+    Dim ap As Outlook.AppointmentItem
+    
+    For i = 1 To total
+        DoEvents
+        On Error Resume Next
+        Set itm = filtered.Item(i)
+        On Error GoTo ErrH
+        
+        If itm Is Nothing Then GoTo Continue
+        If Not (TypeOf itm Is Outlook.AppointmentItem) Then GoTo Continue
+        
+        Set ap = itm
+        examinedCount = examinedCount + 1
+        
+        ' Recurrents : on ne touche pas (cf. modProjectTag : le master
+        ' n'est pas necessairement dans la fenetre, et les occurrences
+        ' ne doivent pas etre modifiees directement)
+        If ap.IsRecurring Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If IsTechnical(ap) Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If ap.Sensitivity = olPrivate Or ap.Sensitivity = olConfidential Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        If HasPersonalCategory(ap.Categories) Then
+            skippedCount = skippedCount + 1
+            GoTo Continue
+        End If
+        
+        ' Filtre rapide : si une categorie auto est deja posee, on
+        ' considere que le RDV a deja ete traite. On evite ainsi de
+        ' recharger les Recipients (lent en Exchange cache) pour rien.
+        If IsAlreadyAutoCategorized(ap.Categories) Then
+            alreadyOkCount = alreadyOkCount + 1
+            GoTo Continue
+        End If
+        
+        ' Cas cible : pas de categorie auto -> on applique.
+        On Error Resume Next
+        Dim catsBefore As String
+        catsBefore = ap.Categories
+        ApplyCategory ap
+        If Err.Number = 0 Then
+            If Not CategoriesAreEquivalent(catsBefore, ap.Categories) Then
+                modifiedCount = modifiedCount + 1
+                modDebugLog.DInfo MOD_NAME, "Rattrape '" & ap.subject & _
+                    "' " & Format(ap.Start, "dd/mm hh:nn") & " -> '" & _
+                    ap.Categories & "'"
+            End If
+        Else
+            errs = errs + 1
+            modDebugLog.DError MOD_NAME, "Rattrapage '" & ap.subject & _
+                "' err " & Err.Number & " - " & Err.Description
+            Err.Clear
+        End If
+        On Error GoTo ErrH
+        
+Continue:
+    Next i
+    
+    ThisOutlookSession.SuspendCalendarEvents = False
+    
+    modDebugLog.DInfo MOD_NAME, "Rattrapage termine : examines=" & examinedCount & _
+        " modifies=" & modifiedCount & " dejaOk=" & alreadyOkCount & _
+        " ignores=" & skippedCount & " erreurs=" & errs
+    Exit Sub
+
+ErrH:
+    ' Restauration imperative meme en erreur, sinon les events restent
+    ' suspendus pour le reste de la session Outlook.
+    Dim errTxt As String                  ' v13.8 : meme correction
+    errTxt = Err.Number & " - " & Err.Description
+    On Error Resume Next
+    ThisOutlookSession.SuspendCalendarEvents = False
+    modDebugLog.DError MOD_NAME, "CatchUpUncolored err " & errTxt
+End Sub
+
+' Vrai si la string Categories contient au moins une des categories
+' auto-gerees (Reunion interne / Reunion externe).
+Private Function IsAlreadyAutoCategorized(ByVal cats As String) As Boolean
+    IsAlreadyAutoCategorized = False
+    If Len(cats) = 0 Then Exit Function
+    
+    Dim arr As Variant
+    arr = SplitCategories(cats)
+    Dim i As Long, c As String
+    For i = LBound(arr) To UBound(arr)
+        c = CStr(arr(i))
+        If IsAutoCategory(c) Then
+            IsAlreadyAutoCategorized = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+'=============================================================================
+' STATISTIQUES DE REUNIONS (v13.5 a v13.7)
+'=============================================================================
+' MeetingStats (Alt+F8) : nombre de reunions internes et externes sur une
+' periode, heures, detail par mois, organisations externes les plus vues et
+' liste des rendez-vous lus, dans un classeur Excel (dossier Sorties).
+' LECTURE SEULE : aucun rendez-vous n'est modifie ni enregistre.
+'
+' Regles de comptage = celles du suivi du temps (modSuiviTemps v2.33) :
+'   - calendrier par defaut, series depliees (une ligne par occurrence) ;
+'   - ecartes : prives / confidentiels, annules, refuses, provisoires, sans
+'     reponse, jours d'absence (au moins STATS_ABS_MIN_H heures en "Absent"
+'     entre STATS_ABS_START_H h et STATS_ABS_END_H h ; les creneaux "Absent"
+'     eux-memes suivent les regles habituelles), journees entieres et blocs
+'     de 23 h 30 et plus, duree nulle. Propres a cette analyse : categorie
+'     personnelle, elements techniques QuickMove.
+'   - interne / externe : categorie deja posee sur le rendez-vous (couleur
+'     du toolkit, ou correction a la main) ; a defaut, DetermineCategory
+'     (meme regle : un participant externe suffit). Un creneau sans invite
+'     n'est pas une reunion : compte a part.
+'   - organisations externes : domaines des participants externes
+'     (destinataires et organisateur), une fois par reunion.
+'   - les rendez-vous prives ne figurent pas dans la liste (comptes dans la
+'     synthese seulement).
+' Garde-fous : STATS_MAX_ITEMS elements et STATS_BUDGET_MS par analyse,
+' respiration tous les 25 elements, taches lourdes differees reportees
+' pendant l'analyse (modDefer.BeginHeavy), une seule analyse a la fois.
+' Lecture interrompue (garde-fou, ou erreur d'Outlook en cours de route) :
+' le classeur est produit avec ce qui a ete lu et le dit en tete de la
+' synthese (resultat partiel, dernier jour lu).
+' Heures : durees reelles des rendez-vous (pas l'arrondi a la demi-heure
+' du suivi du temps ; une reunion de 10 minutes compte pour une reunion).
+' v13.6 : choix du calendrier quand il y en a plusieurs (le mien, ceux de
+' "Mes calendriers", les calendriers partages COCHES dans le volet) ;
+' feuille Graphiques ; creneaux sans invite portant une etiquette de dossier
+' comptes a part ("travail sur dossier") ; adresses de messagerie
+' personnelle (STATS_WEBMAIL) regroupees dans les organisations ; tableau
+' par annee quand la periode en couvre plusieurs.
+' v13.7 : reunions organisees par moi / recues (tableau et graphique) ;
+' graphiques : echelle des heures en heures entieres (le format "0.0"
+' herite des cellules etait lu par un Excel francais comme chiffre, point,
+' chiffre : 50 h s'affichait "5.0"), mois en "mm/yy" sur une ligne,
+' pourcentages sur les secteurs.
+'=============================================================================
+Public Sub MeetingStats()
+    If mStatsRunning Then
+        modUi.Inform T("Une analyse des r~eunions est d~ej~a en cours.", _
+                       "A meeting analysis is already running."), StatsTitle()
+        Exit Sub
+    End If
+
+    Dim dStart As Date, dEnd As Date
+    Dim calFolder As Object
+    If Not StatsAskPeriod(dStart, dEnd) Then Exit Sub
+    Set calFolder = Nothing
+    If Not StatsAskCalendar(calFolder) Then Exit Sub
+
+    mStatsRunning = True
+    modDefer.BeginHeavy
+    On Error Resume Next
+    StatsRun dStart, dEnd, calFolder
+    If Err.Number <> 0 Then
+        modDebugLog.DError MOD_NAME, "MeetingStats err " & Err.Number & " - " & Err.Description
+        Err.Clear
+    End If
+    modDefer.EndHeavy
+    mStatsRunning = False
+End Sub
+
+'=============================================================================
+' MeetingStatsCounts - meme calcul, sans dialogue ni classeur, pour un autre
+' module (par exemple une feuille du rapport des statistiques emails).
+' Renvoie un dictionnaire de compteurs, Nothing si le calendrier est
+' illisible :
+'   INT_N, INT_MIN, EXT_N, EXT_MIN   reunions internes / externes (nombre,
+'                                    minutes)
+'   SOLO_N, SOLO_MIN                 creneaux sans invite (hors reunions)
+'   WORK_N, WORK_MIN                 dont : avec une etiquette de dossier
+'   ORG_N, ORG_MIN                   reunions comptees que j'ai organisees
+'                                    (les autres : recues, invitations)
+'   X_PRIVE, X_ANNUL, X_REFUS, X_PROV, X_SANSREP, X_ABSENCE, X_24H, X_NULLE,
+'   X_PERSO, X_TECH, X_ERR           elements ecartes, par motif
+'   INT_N|aaaa-mm, INT_MIN|aaaa-mm, EXT_N|aaaa-mm, EXT_MIN|aaaa-mm,
+'   WORK_MIN|aaaa-mm                 les memes par mois
+'   TRUNC, LAST_DAY                  lecture arretee a un garde-fou (dernier
+'                                    jour lu)
+' dStart et dEnd : jours entiers, bornes comprises. Calendrier par defaut.
+'=============================================================================
+Public Function MeetingStatsCounts(ByVal dStart As Date, ByVal dEnd As Date) As Object
+    Set MeetingStatsCounts = Nothing
+    On Error GoTo Done
+    Dim cnt As Object, orgN As Object, orgMin As Object
+    Dim rowList As Collection
+    Dim calPath As String
+    Set cnt = CreateObject("Scripting.Dictionary")
+    Set orgN = CreateObject("Scripting.Dictionary")
+    Set orgMin = CreateObject("Scripting.Dictionary")
+    Set rowList = New Collection
+    If StatsCollect(StatsDayOf(dStart), StatsDayOf(dEnd), Nothing, cnt, orgN, orgMin, rowList, calPath) Then
+        Set MeetingStatsCounts = cnt
+    End If
+Done:
+End Function
+
+Private Function StatsTitle() As String
+    StatsTitle = T("Statistiques de r~eunions", "Meeting statistics")
+End Function
+
+Private Function StatsFmtDate(ByVal d As Date) As String
+    StatsFmtDate = Right$("0" & Day(d), 2) & "/" & Right$("0" & Month(d), 2) & "/" & Year(d)
+End Function
+
+Private Function StatsDayOf(ByVal d As Date) As Date
+    StatsDayOf = DateSerial(Year(d), Month(d), Day(d))
+End Function
+
+'-----------------------------------------------------------------------------
+' Saisie de la periode. Formes acceptees (jour/mois/annee) :
+'   01/09/2026 - 30/11/2026    deux dates (aussi "au", un tiret sans espace)
+'   11/2026                    un mois ; 09/2026 - 11/2026 : de mois a mois
+'   2026                       une annee
+' Saisie non comprise : message, puis nouvelle saisie (STATS_MAX_TRIES au
+' plus). Annuler ou champ vide : abandon.
+'-----------------------------------------------------------------------------
+Private Function StatsAskPeriod(ByRef dStart As Date, ByRef dEnd As Date) As Boolean
+    StatsAskPeriod = False
+    On Error GoTo Done
+    Dim answer As String, defaultText As String
+    Dim cancelled As Boolean
+    Dim tries As Long
+    defaultText = "01/01/" & Year(Date) & " - " & StatsFmtDate(Date)
+    For tries = 1 To STATS_MAX_TRIES
+        cancelled = False
+        answer = modUi.AskTextEx( _
+            T("P~eriode ~a analyser (jour/mois/ann~ee) :", "Period to analyse (day/month/year):") & vbCrLf & _
+            T("  deux dates :  01/09/2026 - 30/11/2026", "  two dates:  01/09/2026 - 30/11/2026") & vbCrLf & _
+            T("  un mois :  11/2026", "  one month:  11/2026") & vbCrLf & _
+            T("  une ann~ee :  2026", "  one year:  2026"), _
+            StatsTitle(), cancelled, defaultText)
+        If cancelled Then Exit Function
+        If Len(Trim$(answer)) = 0 Then Exit Function
+        If StatsParsePeriod(answer, dStart, dEnd) Then
+            StatsAskPeriod = True
+            Exit Function
+        End If
+        modUi.Inform T("P~eriode non comprise : ", "Period not understood: ") & Left$(answer, 60) & vbCrLf & _
+                     T("Exemples : 01/09/2026 - 30/11/2026, 11/2026, 2026.", _
+                       "Examples: 01/09/2026 - 30/11/2026, 11/2026, 2026."), _
+                     StatsTitle(), vbExclamation
+        defaultText = Left$(answer, 60)
+    Next tries
+Done:
+End Function
+
+'-----------------------------------------------------------------------------
+' Choix du calendrier (v13.6). Un seul calendrier connu : aucune question,
+' le mien. Sinon : liste numerotee, le mien en 1 (propose). Annuler ou
+' champ vide : abandon (False). calFolder = Nothing : calendrier par defaut.
+' Une erreur dans la recherche des calendriers ne bloque pas l'analyse :
+' calendrier par defaut.
+'-----------------------------------------------------------------------------
+Private Function StatsAskCalendar(ByRef calFolder As Object) As Boolean
+    StatsAskCalendar = True
+    Set calFolder = Nothing
+    On Error GoTo Done
+    Dim calList As Collection, nameList As Collection
+    Set calList = New Collection
+    Set nameList = New Collection
+    StatsListCalendars calList, nameList
+    If calList.count <= 1 Then Exit Function
+
+    Dim listText As String, answer As String, digits As String
+    Dim i As Long, tries As Long, choice As Long
+    Dim cancelled As Boolean
+    listText = ""
+    ' Noms coupes a 40 caracteres : une boite de saisie n'affiche qu'environ
+    ' 1000 caracteres.
+    For i = 1 To STATS_MAX_CALS
+        If i > calList.count Then Exit For
+        listText = listText & "  " & i & ". " & Left$(CStr(nameList.Item(i)), 40) & vbCrLf
+    Next i
+    For tries = 1 To STATS_MAX_TRIES
+        cancelled = False
+        answer = modUi.AskTextEx( _
+            T("Calendrier ~a analyser :", "Calendar to analyse:") & vbCrLf & listText & vbCrLf & _
+            T("Num~ero du calendrier :", "Calendar number:") & vbCrLf & _
+            T("(un calendrier partag~e doit ~xtre coch~e dans le volet pour figurer ici)", _
+              "(a shared calendar must be ticked in the pane to be listed here)"), _
+            StatsTitle(), cancelled, "1")
+        digits = Trim$(answer)
+        If cancelled Or Len(digits) = 0 Then
+            StatsAskCalendar = False
+            Exit Function
+        End If
+        choice = 0
+        If Len(digits) <= 2 Then
+            If StatsAllDigits(digits) Then choice = CLng(digits)
+        End If
+        If choice >= 1 And choice <= calList.count Then
+            If choice > 1 Then Set calFolder = calList.Item(choice)
+            Exit Function
+        End If
+        modUi.Inform T("Num~ero non compris : ", "Number not understood: ") & Left$(answer, 30), _
+                     StatsTitle(), vbExclamation
+    Next tries
+    StatsAskCalendar = False
+    Exit Function
+Done:
+    modDebugLog.DError MOD_NAME, "MeetingStats : choix du calendrier, err " & Err.Number & " - " & _
+        Err.Description & " -> calendrier par defaut"
+    Set calFolder = Nothing
+    StatsAskCalendar = True
+End Function
+
+' Calendriers proposes : le mien d'abord, puis ceux du volet Calendrier de
+' la fenetre active : tous ceux de "Mes calendriers", et les calendriers
+' partages COCHES (un calendrier partage decoche n'est pas ouvert : sa
+' lecture passe par le reseau). STATS_MAX_CALS au plus. Chaque lecture se
+' fait dans une variable : sous On Error Resume Next, un If dont la
+' condition leve une erreur entrerait dans son bloc.
+Private Sub StatsListCalendars(ByVal calList As Collection, ByVal nameList As Collection)
+    On Error Resume Next
+    Dim defCal As Object
+    Dim defId As String
+    Set defCal = Nothing
+    Set defCal = Application.Session.GetDefaultFolder(olFolderCalendar)
+    If defCal Is Nothing Then
+        Err.Clear
+        Exit Sub
+    End If
+    defId = ""
+    defId = CStr(defCal.EntryID)
+    calList.Add defCal
+    nameList.Add T("Mon calendrier", "My calendar")
+
+    Dim xpl As Object, pane As Object, calMod As Object
+    Dim grps As Object, grp As Object, nfs As Object, nf As Object, fld As Object
+    Dim seen As Object
+    Dim gi As Long, fi As Long, nG As Long, nNav As Long, grpType As Long
+    Dim sel As Boolean, known As Boolean
+    Dim fldId As String, shown As String
+    Set seen = CreateObject("Scripting.Dictionary")
+    Set xpl = Nothing
+    Set xpl = Application.ActiveExplorer
+    If xpl Is Nothing Then
+        Err.Clear
+        Exit Sub
+    End If
+    Set pane = Nothing
+    Set pane = xpl.NavigationPane
+    If pane Is Nothing Then
+        Err.Clear
+        Exit Sub
+    End If
+    Set calMod = Nothing
+    Set calMod = pane.Modules.GetNavigationModule(olModuleCalendar)
+    If calMod Is Nothing Then
+        Err.Clear
+        Exit Sub
+    End If
+    Set grps = Nothing
+    Set grps = calMod.NavigationGroups
+    nG = 0
+    nG = grps.count
+    If nG > 50 Then nG = 50
+    For gi = 1 To nG
+        If calList.count >= STATS_MAX_CALS Then Exit For
+        Set grp = Nothing
+        Set grp = grps.Item(gi)
+        If Not grp Is Nothing Then
+            grpType = -1
+            grpType = CLng(grp.GroupType)
+            Set nfs = Nothing
+            Set nfs = grp.NavigationFolders
+            nNav = 0
+            If Not nfs Is Nothing Then nNav = nfs.count
+            If nNav > 200 Then nNav = 200
+            For fi = 1 To nNav
+                If calList.count >= STATS_MAX_CALS Then Exit For
+                Set nf = Nothing
+                Set nf = nfs.Item(fi)
+                sel = False
+                If Not nf Is Nothing Then sel = CBool(nf.IsSelected)
+                Set fld = Nothing
+                If Not nf Is Nothing Then
+                    If grpType = olMyFoldersGroup Or sel Then Set fld = nf.Folder
+                End If
+                fldId = ""
+                If Not fld Is Nothing Then fldId = CStr(fld.EntryID)
+                known = True
+                If Len(fldId) > 0 Then
+                    known = (StrComp(fldId, defId, vbTextCompare) = 0)
+                    If Not known Then known = seen.Exists(fldId)
+                End If
+                If Not known Then
+                    seen.Add fldId, True
+                    shown = ""
+                    shown = CStr(nf.DisplayName)
+                    If Len(shown) = 0 Then shown = CStr(fld.Name)
+                    If grpType <> olMyFoldersGroup Then shown = shown & T(" (partag~e)", " (shared)")
+                    calList.Add fld
+                    nameList.Add shown
+                End If
+            Next fi
+        End If
+    Next gi
+    Err.Clear
+End Sub
+
+Private Function StatsParsePeriod(ByVal txt As String, ByRef dStart As Date, ByRef dEnd As Date) As Boolean
+    StatsParsePeriod = False
+    On Error GoTo Done
+    Dim s As String
+    Dim p As Long
+    Dim d1 As Date, d2 As Date
+    s = LCase$(Trim$(txt))
+    If Len(s) = 0 Then Exit Function
+
+    ' Separateur de plage -> "|"
+    s = Replace(s, " au ", "|")
+    s = Replace(s, " to ", "|")
+    s = Replace(s, " - ", "|")
+    s = Replace(s, ChrW(8211), "|")
+    s = Replace(s, ChrW(8212), "|")
+    If InStr(1, s, "|") = 0 Then
+        ' Un seul tiret, sans espaces autour ("01/09/2026-30/11/2026",
+        ' "2025-2026") : il separe deux bornes si chacune se lit seule
+        ' ("11-2026" reste le mois de novembre).
+        If Len(s) - Len(Replace(s, "-", "")) = 1 Then
+            p = InStr(1, s, "-")
+            If StatsParseDate(Left$(s, p - 1), d1, False) Then
+                If StatsParseDate(Mid$(s, p + 1), d2, True) Then
+                    s = Left$(s, p - 1) & "|" & Mid$(s, p + 1)
+                End If
+            End If
+        End If
+    End If
+
+    p = InStr(1, s, "|")
+    If p > 0 Then
+        If InStr(p + 1, s, "|") > 0 Then Exit Function
+        If Not StatsParseDate(Left$(s, p - 1), d1, False) Then Exit Function
+        If Not StatsParseDate(Mid$(s, p + 1), d2, True) Then Exit Function
+        If d2 < d1 Then
+            ' Bornes inversees : chacune reprend son role (debut / fin de
+            ' mois ou d'annee).
+            If Not StatsParseDate(Mid$(s, p + 1), d1, False) Then Exit Function
+            If Not StatsParseDate(Left$(s, p - 1), d2, True) Then Exit Function
+        End If
+    Else
+        If Not StatsParseDate(s, d1, False) Then Exit Function
+        If Not StatsParseDate(s, d2, True) Then Exit Function
+    End If
+    If d2 < d1 Then Exit Function
+    dStart = d1
+    dEnd = d2
+    StatsParsePeriod = True
+Done:
+End Function
+
+' Une borne : "aaaa", "mm/aaaa" ou "jj/mm/aaaa" (separateurs / . - ; annee
+' sur 2 chiffres admise dans une date complete seulement).
+' asEnd = True : fin de l'annee ou du mois.
+Private Function StatsParseDate(ByVal part As String, ByRef d As Date, ByVal asEnd As Boolean) As Boolean
+    StatsParseDate = False
+    On Error GoTo Done
+    Dim s As String
+    s = Trim$(part)
+    s = Replace(s, ".", "/")
+    s = Replace(s, "-", "/")
+    s = Replace(s, " ", "")
+    If Len(s) = 0 Then Exit Function
+
+    Dim parts() As String
+    Dim n As Long, i As Long
+    parts = Split(s, "/")
+    n = UBound(parts) - LBound(parts) + 1
+    If n < 1 Or n > 3 Then Exit Function
+    For i = LBound(parts) To UBound(parts)
+        If Len(parts(i)) = 0 Or Len(parts(i)) > 4 Then Exit Function
+        If Not StatsAllDigits(parts(i)) Then Exit Function
+    Next i
+
+    Dim yy As Long, mm As Long, dd As Long
+    If n = 1 Then
+        If Len(parts(0)) <> 4 Then Exit Function
+        yy = CLng(parts(0))
+        If asEnd Then
+            mm = 12
+            dd = 31
+        Else
+            mm = 1
+            dd = 1
+        End If
+    ElseIf n = 2 Then
+        ' mois/annee : annee sur 4 chiffres ("11/12" serait pris pour
+        ' novembre 2012 alors qu'on pense au 11 decembre)
+        If Len(parts(1)) <> 4 Then Exit Function
+        mm = CLng(parts(0))
+        yy = CLng(parts(1))
+        If mm < 1 Or mm > 12 Then Exit Function
+        If asEnd Then
+            dd = StatsLastDay(yy, mm)
+        Else
+            dd = 1
+        End If
+    Else
+        dd = CLng(parts(0))
+        mm = CLng(parts(1))
+        yy = StatsYear(parts(2))
+        If mm < 1 Or mm > 12 Then Exit Function
+        If dd < 1 Or dd > StatsLastDay(yy, mm) Then Exit Function
+    End If
+    If yy < 1990 Or yy > 2100 Then Exit Function
+    d = DateSerial(yy, mm, dd)
+    StatsParseDate = True
+Done:
+End Function
+
+Private Function StatsAllDigits(ByVal s As String) As Boolean
+    StatsAllDigits = False
+    Dim i As Long, c As String
+    If Len(s) = 0 Then Exit Function
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If c < "0" Or c > "9" Then Exit Function
+    Next i
+    StatsAllDigits = True
+End Function
+
+' Annee d'une date complete : sur 4 chiffres, ou sur 2 (20xx). 0 sinon.
+Private Function StatsYear(ByVal s As String) As Long
+    StatsYear = 0
+    If Len(s) = 4 Then
+        StatsYear = CLng(s)
+    ElseIf Len(s) = 2 Then
+        StatsYear = 2000 + CLng(s)
+    End If
+End Function
+
+Private Function StatsLastDay(ByVal yy As Long, ByVal mm As Long) As Long
+    Select Case mm
+        Case 4, 6, 9, 11
+            StatsLastDay = 30
+        Case 2
+            If (yy Mod 4 = 0 And yy Mod 100 <> 0) Or (yy Mod 400 = 0) Then
+                StatsLastDay = 29
+            Else
+                StatsLastDay = 28
+            End If
+        Case Else
+            StatsLastDay = 31
+    End Select
+End Function
+
+Private Function StatsMonthKey(ByVal yy As Long, ByVal mm As Long) As String
+    StatsMonthKey = CStr(yy) & "-" & Right$("0" & mm, 2)
+End Function
+
+'-----------------------------------------------------------------------------
+' Deroulement : lecture du calendrier, puis classeur. Le classeur s'ouvre
+' sans boite de plus ; s'il ne peut pas etre produit, le resume est affiche.
+'-----------------------------------------------------------------------------
+Private Sub StatsRun(ByVal dStart As Date, ByVal dEnd As Date, ByVal calFolder As Object)
+    On Error GoTo ErrH
+    Dim startMs As Double
+    startMs = modCommon.TickMs()
+    modDebugLog.DInfo MOD_NAME, "MeetingStats : periode " & StatsFmtDate(dStart) & " - " & StatsFmtDate(dEnd)
+    modUi.Toast T("Analyse des r~eunions du ", "Analysing meetings from ") & StatsFmtDate(dStart) & _
+                T(" au ", " to ") & StatsFmtDate(dEnd) & vbLf & _
+                T("Le classeur s'ouvrira ~a la fin.", "The workbook will open when done."), uiInfo
+
+    Dim cnt As Object, orgN As Object, orgMin As Object
+    Dim rowList As Collection
+    Dim calPath As String
+    Set cnt = CreateObject("Scripting.Dictionary")
+    Set orgN = CreateObject("Scripting.Dictionary")
+    Set orgMin = CreateObject("Scripting.Dictionary")
+    Set rowList = New Collection
+
+    If Not StatsCollect(dStart, dEnd, calFolder, cnt, orgN, orgMin, rowList, calPath) Then
+        modUi.Fail T("Lecture du calendrier impossible (d~etail dans le journal).", _
+                     "The calendar could not be read (details in the log)."), StatsTitle()
+        Exit Sub
+    End If
+
+    modDebugLog.DInfo MOD_NAME, "MeetingStats : " & rowList.count & " element(s) lu(s), " & _
+        StatsGet(cnt, "INT_N") & " interne(s), " & StatsGet(cnt, "EXT_N") & " externe(s), " & _
+        StatsGet(cnt, "SOLO_N") & " sans invite, " & Format$(modCommon.ElapsedMs(startMs) / 1000, "0.0") & " s" & _
+        IIf(StatsGet(cnt, "TRUNC") > 0, " (lecture arretee avant la fin)", "")
+
+    Dim filePath As String, xlErr As String
+    If StatsWriteWorkbook(dStart, dEnd, cnt, orgN, orgMin, rowList, calPath, filePath, xlErr) Then
+        If Len(filePath) > 0 Then
+            modDebugLog.DInfo MOD_NAME, "MeetingStats : classeur " & filePath
+        Else
+            modDebugLog.DInfo MOD_NAME, "MeetingStats : classeur ouvert, non enregistre (" & xlErr & ")"
+            modUi.Toast T("Classeur ouvert mais pas enregistr~e.", "Workbook open but not saved.") & vbLf & _
+                        T("Enregistre-le ~a la main si tu veux le garder.", "Save it by hand if you want to keep it."), uiWarn
+        End If
+    Else
+        modDebugLog.DError MOD_NAME, "MeetingStats : classeur non produit (" & xlErr & ")"
+        modUi.Inform StatsSummaryText(dStart, dEnd, cnt) & vbCrLf & vbCrLf & _
+                     T("Classeur Excel non produit : ", "Excel workbook not produced: ") & Left$(xlErr, 120), _
+                     StatsTitle(), vbExclamation
+    End If
+    Exit Sub
+ErrH:
+    modDebugLog.DError MOD_NAME, "MeetingStats (StatsRun) err " & Err.Number & " - " & Err.Description
+    modUi.Fail T("L'analyse des r~eunions s'est arr~xt~ee sur une erreur (d~etail dans le journal).", _
+                 "The meeting analysis stopped on an error (details in the log)."), StatsTitle()
+End Sub
+
+Private Sub StatsAdd(ByVal cnt As Object, ByVal key As String, ByVal amount As Double)
+    If cnt.Exists(key) Then
+        cnt.Item(key) = CDbl(cnt.Item(key)) + amount
+    Else
+        cnt.Add key, amount
+    End If
+End Sub
+
+Private Function StatsGet(ByVal cnt As Object, ByVal key As String) As Double
+    StatsGet = 0
+    If cnt Is Nothing Then Exit Function
+    If cnt.Exists(key) Then StatsGet = CDbl(cnt.Item(key))
+End Function
+
+'-----------------------------------------------------------------------------
+' Lecture du calendrier (calChosen, ou le calendrier par defaut) entre dStart et dEnd (jours entiers,
+' bornes comprises). Remplit les compteurs, les organisations externes et
+' la liste (une ligne par element lu). False si le calendrier est illisible.
+' Lecture interrompue (garde-fou, ou erreur apres le premier element) :
+' True, compteur TRUNC a 1 et LAST_DAY = dernier jour lu.
+'-----------------------------------------------------------------------------
+Private Function StatsCollect(ByVal dStart As Date, ByVal dEnd As Date, ByVal calChosen As Object, _
+                              ByVal cnt As Object, ByVal orgN As Object, ByVal orgMin As Object, _
+                              ByVal rowList As Collection, ByRef calPath As String) As Boolean
+    StatsCollect = False
+    ' guard et reading servent aussi au gestionnaire d'erreur : declares en tete.
+    Dim guard As Long
+    Dim reading As Boolean
+    On Error GoTo ErrH
+
+    ' calChosen = Nothing : calendrier par defaut.
+    Dim calFolder As Object
+    Set calFolder = calChosen
+    If calFolder Is Nothing Then Set calFolder = Application.Session.GetDefaultFolder(olFolderCalendar)
+    calPath = ""
+    On Error Resume Next
+    calPath = CStr(calFolder.FolderPath)
+    On Error GoTo ErrH
+
+    ' Jours d'absence (regle du suivi du temps).
+    Dim absDays As Object
+    Set absDays = StatsAbsenceDays(calFolder, dStart, dEnd)
+
+    ' Series depliees : tri par debut PUIS IncludeRecurrences, puis filtre
+    ' sur le debut. Date du filtre au format du poste (FormatDaslDate).
+    Dim calItems As Object, filtered As Object
+    Dim dasl As String
+    Set calItems = calFolder.items
+    calItems.Sort "[Start]"
+    calItems.IncludeRecurrences = True
+    dasl = "[Start] >= '" & modCommon.FormatDaslDate(dStart) & "' AND [Start] <= '" & _
+           modCommon.FormatDaslDate(dEnd + TimeSerial(23, 59, 0)) & "'"
+    Set filtered = calItems.Restrict(dasl)
+
+    Dim extCat As String, intCat As String
+    extCat = modConfig.ExternalMeetingCategory()
+    intCat = modConfig.InternalMeetingCategory()
+
+    ' Participants d'une serie lus une seule fois (cf. StatsNature).
+    Dim seriesCache As Object
+    Set seriesCache = CreateObject("Scripting.Dictionary")
+
+    ' GetFirst / GetNext : avec IncludeRecurrences, ni For Each ni Count ne
+    ' sont fiables.
+    Dim evt As Object
+    Dim startMs As Double
+    startMs = modCommon.TickMs()
+    reading = True
+    Set evt = filtered.GetFirst
+    Do While Not evt Is Nothing
+        guard = guard + 1
+        If guard > STATS_MAX_ITEMS Then
+            StatsAdd cnt, "TRUNC", 1
+            Exit Do
+        End If
+        If (guard Mod 25) = 0 Then
+            DoEvents
+            If modCommon.ElapsedMs(startMs) > STATS_BUDGET_MS Then
+                StatsAdd cnt, "TRUNC", 1
+                Exit Do
+            End If
+        End If
+        If TypeOf evt Is Outlook.AppointmentItem Then
+            StatsOneItem evt, dStart, dEnd, absDays, extCat, intCat, seriesCache, cnt, orgN, orgMin, rowList
+        End If
+        Set evt = filtered.GetNext
+    Loop
+    reading = False
+
+    StatsCollect = True
+    Exit Function
+ErrH:
+    modDebugLog.DError MOD_NAME, "MeetingStats : lecture du calendrier, err " & Err.Number & " - " & Err.Description
+    ' Erreur EN COURS de lecture : ce qui a ete lu est rendu, signale partiel
+    ' (comme un garde-fou). Avant le premier element : calendrier illisible.
+    If reading And guard > 0 Then
+        StatsAdd cnt, "TRUNC", 1
+        StatsCollect = True
+    End If
+End Function
+
+'-----------------------------------------------------------------------------
+' Un element du calendrier : ecarte (motif) ou compte (interne / externe /
+' creneau sans invite). Une erreur de lecture n'arrete pas l'analyse :
+' l'element est compte "illisible".
+'-----------------------------------------------------------------------------
+Private Sub StatsOneItem(ByVal evt As Object, ByVal dStart As Date, ByVal dEnd As Date, _
+                         ByVal absDays As Object, ByVal extCat As String, ByVal intCat As String, _
+                         ByVal seriesCache As Object, ByVal cnt As Object, _
+                         ByVal orgN As Object, ByVal orgMin As Object, ByVal rowList As Collection)
+    On Error Resume Next
+    Dim evStart As Date, evDay As Date
+    Dim durMin As Long, sens As Long, resp As Long, mtgStatus As Long, busy As Long, recState As Long
+    Dim allDay As Boolean
+    Dim subj As String, cats As String
+
+    evStart = 0
+    evStart = CDate(evt.Start)
+    If evStart = 0 Then
+        StatsAdd cnt, "X_ERR", 1
+        Err.Clear
+        Exit Sub
+    End If
+    evDay = DateSerial(Year(evStart), Month(evStart), Day(evStart))
+    ' Bornes du filtre : controle explicite (comme le suivi du temps).
+    If evDay < dStart Or evDay > dEnd Then Exit Sub
+    If cnt.Exists("LAST_DAY") Then
+        cnt.Item("LAST_DAY") = CDbl(CLng(evDay))
+    Else
+        cnt.Add "LAST_DAY", CDbl(CLng(evDay))
+    End If
+
+    durMin = 0
+    durMin = CLng(evt.Duration)
+    sens = 0
+    sens = CLng(evt.Sensitivity)
+    resp = 0
+    resp = CLng(evt.ResponseStatus)
+    mtgStatus = 0
+    mtgStatus = CLng(evt.MeetingStatus)
+    busy = -1
+    busy = CLng(evt.BusyStatus)
+    recState = 0
+    recState = CLng(evt.RecurrenceState)
+    allDay = False
+    allDay = CBool(evt.AllDayEvent)
+    subj = ""
+    subj = CStr(evt.subject)
+    cats = ""
+    cats = CStr(evt.Categories)
+    Err.Clear
+
+    Dim nature As String, reason As String, orgs As String
+    nature = ""
+    reason = ""
+    orgs = ""
+
+    ' Prives et elements techniques du toolkit : comptes, jamais listes
+    ' (ni objet ni horaire dans le classeur).
+    If sens = olPrivate Or sens = olConfidential Then
+        StatsAdd cnt, "X_PRIVE", 1
+        Exit Sub
+    End If
+    If InStr(1, subj, "QuickMove_", vbTextCompare) > 0 Or InStr(1, cats, "QuickMove", vbTextCompare) > 0 Then
+        StatsAdd cnt, "X_TECH", 1
+        Exit Sub
+    End If
+
+    If StatsIsCancelled(subj, mtgStatus) Then
+        reason = "X_ANNUL"
+    ElseIf resp = olResponseDeclined Then
+        reason = "X_REFUS"
+    ElseIf resp = olResponseTentative Then
+        reason = "X_PROV"
+    ElseIf resp = olResponseNotResponded Then
+        reason = "X_SANSREP"
+    ElseIf StatsIsAbsent(absDays, evDay) And busy <> olOutOfOffice Then
+        reason = "X_ABSENCE"
+    ElseIf allDay Or durMin >= STATS_ALLDAY_MIN Then
+        reason = "X_24H"
+    ElseIf durMin <= 0 Then
+        reason = "X_NULLE"
+    ElseIf modConfig.ContainsPersonalCategory(cats) Then
+        reason = "X_PERSO"
+    Else
+        StatsNature evt, cats, recState, extCat, intCat, seriesCache, nature, orgs
+        If nature = "?" Then reason = "X_ERR"
+    End If
+    Err.Clear
+
+    Dim monthKey As String
+    monthKey = StatsMonthKey(Year(evStart), Month(evStart))
+    Dim counted As Boolean
+    counted = False
+    If Len(reason) > 0 Then
+        StatsAdd cnt, reason, 1
+        nature = ""
+        orgs = ""
+    ElseIf nature = "E" Then
+        counted = True
+        StatsAdd cnt, "EXT_N", 1
+        StatsAdd cnt, "EXT_MIN", durMin
+        StatsAdd cnt, "EXT_N|" & monthKey, 1
+        StatsAdd cnt, "EXT_MIN|" & monthKey, durMin
+        StatsAddOrgs orgs, durMin, orgN, orgMin
+        If resp = olResponseOrganized Then
+            StatsAdd cnt, "ORG_N", 1
+            StatsAdd cnt, "ORG_MIN", durMin
+        End If
+    ElseIf nature = "I" Then
+        counted = True
+        StatsAdd cnt, "INT_N", 1
+        StatsAdd cnt, "INT_MIN", durMin
+        StatsAdd cnt, "INT_N|" & monthKey, 1
+        StatsAdd cnt, "INT_MIN|" & monthKey, durMin
+        If resp = olResponseOrganized Then
+            StatsAdd cnt, "ORG_N", 1
+            StatsAdd cnt, "ORG_MIN", durMin
+        End If
+    Else
+        ' Creneau sans invite. Avec une etiquette de dossier : travail sur
+        ' dossier (v13.6), compte a part ; SOLO_* reste le total des deux.
+        StatsAdd cnt, "SOLO_N", 1
+        StatsAdd cnt, "SOLO_MIN", durMin
+        If StatsHasProjectTag(subj) Then
+            reason = "X_WORK"
+            StatsAdd cnt, "WORK_N", 1
+            StatsAdd cnt, "WORK_MIN", durMin
+            StatsAdd cnt, "WORK_MIN|" & monthKey, durMin
+        Else
+            reason = "X_SOLO"
+        End If
+    End If
+
+    ' Ligne de la liste : debut, duree (h), objet, nature, comptee, motif,
+    ' organisations externes, reponse, serie.
+    rowList.Add Array(evStart, durMin / 60, Left$(subj, 250), StatsNatureLabel(nature), _
+                      IIf(counted, T("Oui", "Yes"), T("Non", "No")), StatsReasonLabel(reason), _
+                      Left$(Replace(orgs, ";", "; "), 250), StatsRespLabel(resp), _
+                      IIf(recState <> olApptNotRecurring, T("Oui", "Yes"), ""))
+    Err.Clear
+End Sub
+
+' L'objet porte-t-il une etiquette de dossier du toolkit ("[code/...]") ?
+' Meme regle que modProjectTag : l'objet change quand on retire l'etiquette.
+Private Function StatsHasProjectTag(ByVal subj As String) As Boolean
+    On Error Resume Next
+    StatsHasProjectTag = False
+    If InStr(1, subj, "[") = 0 Then Exit Function
+    Dim stripped As String
+    stripped = subj
+    Err.Clear
+    stripped = modProjectTag.StripProjectTag(subj)
+    If Err.Number <> 0 Then
+        Err.Clear
+        Exit Function
+    End If
+    ' StripProjectTag rend un objet sans espaces autour : comparer a Trim$.
+    StatsHasProjectTag = (StrComp(stripped, Trim$(subj), vbBinaryCompare) <> 0)
+End Function
+
+Private Function StatsIsCancelled(ByVal subj As String, ByVal mtgStatus As Long) As Boolean
+    StatsIsCancelled = True
+    If mtgStatus = olMeetingCanceled Or mtgStatus = olMeetingReceivedAndCanceled Then Exit Function
+    If InStr(1, subj, A("Annul~e:"), vbTextCompare) > 0 Then Exit Function
+    If InStr(1, subj, A("Annul~e :"), vbTextCompare) > 0 Then Exit Function
+    If InStr(1, subj, "Cancelled:", vbTextCompare) > 0 Then Exit Function
+    If InStr(1, subj, "Canceled:", vbTextCompare) > 0 Then Exit Function
+    StatsIsCancelled = False
+End Function
+
+Private Function StatsIsAbsent(ByVal absDays As Object, ByVal evDay As Date) As Boolean
+    StatsIsAbsent = False
+    If absDays Is Nothing Then Exit Function
+    StatsIsAbsent = absDays.Exists(CLng(evDay))
+End Function
+
+' La liste de categories contient-elle ce nom (separateurs , et ;) ?
+Private Function StatsHasCategory(ByVal cats As String, ByVal wanted As String) As Boolean
+    StatsHasCategory = False
+    On Error GoTo Done
+    If Len(cats) = 0 Or Len(wanted) = 0 Then Exit Function
+    Dim arr As Variant
+    Dim i As Long
+    arr = SplitCategories(cats)
+    For i = LBound(arr) To UBound(arr)
+        If StrComp(CStr(arr(i)), wanted, vbTextCompare) = 0 Then
+            StatsHasCategory = True
+            Exit Function
+        End If
+    Next i
+Done:
+End Function
+
+'-----------------------------------------------------------------------------
+' Nature d'un rendez-vous retenu : "E" externe, "I" interne, "S" creneau
+' sans invite, "?" illisible. orgs : domaines externes separes par ";".
+' La categorie deja posee fait foi ; les participants ne sont lus que s'il
+' n'y en a pas (nature a calculer) ou si la reunion est externe (domaines).
+' seriesCache : "V|serie" -> verdict, "D|serie" -> domaines.
+'-----------------------------------------------------------------------------
+Private Sub StatsNature(ByVal evt As Object, ByVal cats As String, ByVal recState As Long, _
+                        ByVal extCat As String, ByVal intCat As String, ByVal seriesCache As Object, _
+                        ByRef nature As String, ByRef orgs As String)
+    On Error Resume Next
+    nature = ""
+    orgs = ""
+    If StatsHasCategory(cats, extCat) Then
+        nature = "E"
+    ElseIf StatsHasCategory(cats, intCat) Then
+        nature = "I"
+    End If
+    If nature = "I" Then Exit Sub
+
+    ' Occurrence d'une serie : participants lus une fois pour la serie
+    ' (une exception de serie peut avoir d'autres invites : lue a part).
+    Dim cacheKey As String
+    cacheKey = ""
+    If recState = olApptOccurrence Then cacheKey = CStr(evt.GlobalAppointmentID)
+    Err.Clear
+
+    If Len(nature) = 0 Then
+        If Len(cacheKey) > 0 And seriesCache.Exists("V|" & cacheKey) Then
+            nature = CStr(seriesCache.Item("V|" & cacheKey))
+        Else
+            nature = StatsVerdict(evt)
+            If Len(cacheKey) > 0 Then seriesCache.Add "V|" & cacheKey, nature
+        End If
+    End If
+    If nature = "E" Then
+        If Len(cacheKey) > 0 And seriesCache.Exists("D|" & cacheKey) Then
+            orgs = CStr(seriesCache.Item("D|" & cacheKey))
+        Else
+            orgs = StatsDomains(evt)
+            If Len(cacheKey) > 0 Then seriesCache.Add "D|" & cacheKey, orgs
+        End If
+    End If
+    Err.Clear
+End Sub
+
+' Verdict de DetermineCategory (la regle de la couleur) : "E" externe,
+' "I" interne, "S" aucun participant, "?" lecture impossible.
+Private Function StatsVerdict(ByVal evt As Object) As String
+    On Error Resume Next
+    StatsVerdict = "?"
+    Dim verdict As String
+    verdict = ""
+    Err.Clear
+    verdict = DetermineCategory(evt)
+    If Err.Number <> 0 Then
+        Err.Clear
+        Exit Function
+    End If
+    If Len(verdict) = 0 Then
+        StatsVerdict = "S"
+    ElseIf StrComp(verdict, modConfig.ExternalMeetingCategory(), vbTextCompare) = 0 Then
+        StatsVerdict = "E"
+    Else
+        StatsVerdict = "I"
+    End If
+End Function
+
+' Domaines externes d'une reunion (destinataires et organisateur), une fois
+' chacun, separes par ";". "" si aucun n'est lisible.
+Private Function StatsDomains(ByVal evt As Object) As String
+    On Error Resume Next
+    StatsDomains = ""
+    Dim seen As Object
+    Dim recips As Object, rcp As Object
+    Dim dom As String, list As String
+    Set seen = CreateObject("Scripting.Dictionary")
+    seen.CompareMode = 1
+    list = ""
+    Set recips = Nothing
+    Set recips = evt.Recipients
+    If Not recips Is Nothing Then
+        For Each rcp In recips
+            dom = ""
+            dom = LCase$(modSmtp.ExtractDomain(modSmtp.RecipientSmtp(rcp)))
+            If Len(dom) > 0 Then
+                If Not modSmtp.IsInternalDomain(dom) Then
+                    dom = StatsOrgLabel(dom)
+                    If Not seen.Exists(dom) Then
+                        seen.Add dom, True
+                        If Len(list) > 0 Then list = list & ";"
+                        list = list & dom
+                    End If
+                End If
+            End If
+        Next rcp
+    End If
+    dom = ""
+    dom = LCase$(modSmtp.ExtractDomain(modSmtp.OrganizerSmtp(evt)))
+    If Len(dom) > 0 Then
+        If Not modSmtp.IsInternalDomain(dom) Then
+            dom = StatsOrgLabel(dom)
+            If Not seen.Exists(dom) Then
+                If Len(list) > 0 Then list = list & ";"
+                list = list & dom
+            End If
+        End If
+    End If
+    Err.Clear
+    StatsDomains = list
+End Function
+
+' Nom d'organisation d'un domaine externe : le domaine, sauf pour les
+' messageries personnelles (STATS_WEBMAIL), regroupees sous un seul nom
+' (gmail.com n'est pas une organisation).
+Private Function StatsOrgLabel(ByVal dom As String) As String
+    StatsOrgLabel = dom
+    If InStr(1, STATS_WEBMAIL, "|" & dom & "|", vbTextCompare) > 0 Then
+        StatsOrgLabel = T("(adresses personnelles)", "(personal addresses)")
+    End If
+End Function
+
+Private Sub StatsAddOrgs(ByVal orgs As String, ByVal durMin As Long, _
+                         ByVal orgN As Object, ByVal orgMin As Object)
+    If Len(orgs) = 0 Then Exit Sub
+    Dim parts() As String
+    Dim i As Long
+    parts = Split(orgs, ";")
+    For i = LBound(parts) To UBound(parts)
+        If Len(parts(i)) > 0 Then
+            StatsAdd orgN, parts(i), 1
+            StatsAdd orgMin, parts(i), durMin
+        End If
+    Next i
+End Sub
+
+'-----------------------------------------------------------------------------
+' Jours d'absence de la periode : dictionnaire CLng(jour) -> heures en
+' "Absent" entre STATS_ABS_START_H h et STATS_ABS_END_H h, pour les jours
+' qui atteignent STATS_ABS_MIN_H. Regle de modSuiviTemps v2.31
+' (ChargerJoursAbsence) : creneaux "Absent" ni annules ni refuses, prives
+' compris, recouvrements comptes une fois (par quart d'heure), creneaux qui
+' CHEVAUCHENT la periode (filtre sur la fin : un conge commence avant est
+' vu). Erreur : dictionnaire vide (regle non appliquee) et ligne au journal.
+'-----------------------------------------------------------------------------
+Private Function StatsAbsenceDays(ByVal calFolder As Object, ByVal dStart As Date, ByVal dEnd As Date) As Object
+    Dim result As Object
+    Set result = CreateObject("Scripting.Dictionary")
+    Set StatsAbsenceDays = result
+    On Error GoTo ErrH
+
+    Dim slots As Object, perDay As Object
+    Set slots = CreateObject("Scripting.Dictionary")     ' "jour|quart d'heure"
+    Set perDay = CreateObject("Scripting.Dictionary")    ' jour -> quarts d'heure couverts
+
+    Dim absItems As Object, absFiltered As Object
+    Set absItems = calFolder.items
+    absItems.Sort "[Start]"
+    absItems.IncludeRecurrences = True
+    Set absFiltered = absItems.Restrict("[Start] <= '" & _
+        modCommon.FormatDaslDate(dEnd + TimeSerial(23, 59, 0)) & "' AND [End] > '" & _
+        modCommon.FormatDaslDate(dStart) & "'")
+
+    Dim ev As Object
+    Dim guard As Long
+    Set ev = absFiltered.GetFirst
+    Do While Not ev Is Nothing
+        guard = guard + 1
+        If guard > STATS_MAX_ITEMS Then Exit Do
+        If (guard Mod 50) = 0 Then DoEvents
+        StatsAbsenceOne ev, CLng(dStart), CLng(dEnd), slots, perDay
+        Set ev = absFiltered.GetNext
+    Loop
+
+    Dim k As Variant
+    Dim hoursAbs As Double
+    For Each k In perDay.Keys
+        hoursAbs = CDbl(perDay.Item(k)) / 4
+        If hoursAbs >= STATS_ABS_MIN_H Then result.Add CLng(k), hoursAbs
+    Next k
+    Exit Function
+ErrH:
+    modDebugLog.DError MOD_NAME, "MeetingStats : jours d'absence illisibles (" & Err.Number & " - " & _
+        Err.Description & ") -> regle non appliquee"
+    result.RemoveAll
+End Function
+
+Private Sub StatsAbsenceOne(ByVal ev As Object, ByVal firstDay As Long, ByVal lastDay As Long, _
+                            ByVal slots As Object, ByVal perDay As Object)
+    On Error Resume Next
+    Dim busy As Long, resp As Long, mtgStatus As Long
+    Dim subj As String
+    busy = -1
+    busy = CLng(ev.BusyStatus)
+    If busy <> olOutOfOffice Then
+        Err.Clear
+        Exit Sub
+    End If
+    resp = 0
+    resp = CLng(ev.ResponseStatus)
+    mtgStatus = 0
+    mtgStatus = CLng(ev.MeetingStatus)
+    subj = ""
+    subj = CStr(ev.subject)
+    If resp = olResponseDeclined Or StatsIsCancelled(subj, mtgStatus) Then
+        Err.Clear
+        Exit Sub
+    End If
+
+    Dim sD As Double, eD As Double
+    sD = 0
+    eD = 0
+    sD = CDbl(CDate(ev.Start))
+    eD = CDbl(CDate(ev.End))
+    Err.Clear
+    If sD = 0 Or eD <= sD Then Exit Sub
+
+    Dim winStart As Long, winEnd As Long
+    winStart = STATS_ABS_START_H * 60
+    winEnd = STATS_ABS_END_H * 60
+
+    Dim j1 As Long, j2 As Long, jj As Long, q As Long
+    Dim mFrom As Long, mTo As Long
+    Dim slotKey As String
+    j1 = CLng(Int(sD))
+    If j1 < firstDay Then j1 = firstDay
+    j2 = CLng(Int(eD - 1# / 86400#))        ' fin a minuit = jour precedent
+    If j2 > lastDay Then j2 = lastDay
+    For jj = j1 To j2
+        ' minutes depuis minuit du jour jj, bornees a la fenetre de reference
+        mFrom = CLng((sD - jj) * 1440#)
+        mTo = CLng((eD - jj) * 1440#)
+        If mFrom < winStart Then mFrom = winStart
+        If mTo > winEnd Then mTo = winEnd
+        If mTo > mFrom Then
+            For q = (mFrom - winStart) \ 15 To (mTo - winStart - 1) \ 15
+                slotKey = CStr(jj) & "|" & CStr(q)
+                If Not slots.Exists(slotKey) Then
+                    slots.Add slotKey, True
+                    If perDay.Exists(jj) Then
+                        perDay.Item(jj) = CLng(perDay.Item(jj)) + 1
+                    Else
+                        perDay.Add jj, 1
+                    End If
+                End If
+            Next q
+        End If
+    Next jj
+    Err.Clear
+End Sub
+
+' --- libelles ----------------------------------------------------------------
+Private Function StatsNatureLabel(ByVal nature As String) As String
+    Select Case nature
+        Case "I"
+            StatsNatureLabel = T("Interne", "Internal")
+        Case "E"
+            StatsNatureLabel = T("Externe", "External")
+        Case Else
+            StatsNatureLabel = ""
+    End Select
+End Function
+
+Private Function StatsReasonLabel(ByVal reason As String) As String
+    Select Case reason
+        Case ""
+            StatsReasonLabel = ""
+        Case "X_SOLO"
+            StatsReasonLabel = T("cr~eneau sans invit~e", "slot without attendee")
+        Case "X_WORK"
+            StatsReasonLabel = T("travail sur dossier", "work on a project")
+        Case "X_ANNUL"
+            StatsReasonLabel = T("annul~ee", "cancelled")
+        Case "X_REFUS"
+            StatsReasonLabel = T("refus~ee", "declined")
+        Case "X_PROV"
+            StatsReasonLabel = T("provisoire", "tentative")
+        Case "X_SANSREP"
+            StatsReasonLabel = T("sans r~eponse", "not responded")
+        Case "X_ABSENCE"
+            StatsReasonLabel = T("jour d'absence", "day of absence")
+        Case "X_24H"
+            StatsReasonLabel = T("journ~ee enti~fre", "all day")
+        Case "X_NULLE"
+            StatsReasonLabel = T("dur~ee nulle", "zero duration")
+        Case "X_PERSO"
+            StatsReasonLabel = T("cat~egorie personnelle", "personal category")
+        Case Else
+            StatsReasonLabel = T("illisible", "unreadable")
+    End Select
+End Function
+
+Private Function StatsRespLabel(ByVal resp As Long) As String
+    Select Case resp
+        Case olResponseOrganized
+            StatsRespLabel = T("organisateur", "organizer")
+        Case olResponseAccepted
+            StatsRespLabel = T("accept~ee", "accepted")
+        Case olResponseTentative
+            StatsRespLabel = T("provisoire", "tentative")
+        Case olResponseDeclined
+            StatsRespLabel = T("refus~ee", "declined")
+        Case olResponseNotResponded
+            StatsRespLabel = T("sans r~eponse", "not responded")
+        Case Else
+            StatsRespLabel = ""
+    End Select
+End Function
+
+Private Function StatsHours(ByVal cnt As Object, ByVal key As String) As Double
+    StatsHours = StatsGet(cnt, key) / 60
+End Function
+
+' Resume en quelques lignes (affiche quand le classeur ne peut pas l'etre).
+Private Function StatsSummaryText(ByVal dStart As Date, ByVal dEnd As Date, ByVal cnt As Object) As String
+    Dim s As String
+    s = T("R~eunions du ", "Meetings from ") & StatsFmtDate(dStart) & T(" au ", " to ") & StatsFmtDate(dEnd) & vbCrLf & _
+        T("Internes : ", "Internal: ") & StatsGet(cnt, "INT_N") & " (" & Format$(StatsHours(cnt, "INT_MIN"), "0.0") & " h)" & vbCrLf & _
+        T("Externes : ", "External: ") & StatsGet(cnt, "EXT_N") & " (" & Format$(StatsHours(cnt, "EXT_MIN"), "0.0") & " h)" & vbCrLf & _
+        T("Cr~eneaux sans invit~e : ", "Slots without attendee: ") & StatsGet(cnt, "SOLO_N") & _
+        " (" & Format$(StatsHours(cnt, "SOLO_MIN"), "0.0") & " h)"
+    If StatsGet(cnt, "TRUNC") > 0 Then
+        s = s & vbCrLf & T("R~esultat partiel : lecture arr~xt~ee au ", "Partial result: reading stopped on ") & _
+            StatsFmtDate(CDate(StatsGet(cnt, "LAST_DAY")))
+    End If
+    StatsSummaryText = s
+End Function
+
+' --- tableaux du classeur ------------------------------------------------------
+' Nombre d'annees civiles de la periode (bornes comprises).
+Private Function StatsYearCount(ByVal dStart As Date, ByVal dEnd As Date) As Long
+    StatsYearCount = Year(dEnd) - Year(dStart) + 1
+    If StatsYearCount < 1 Then StatsYearCount = 1
+End Function
+
+' Nombre de mois de la periode (bornes comprises).
+Private Function StatsMonthCount(ByVal dStart As Date, ByVal dEnd As Date) As Long
+    StatsMonthCount = (Year(dEnd) - Year(dStart)) * 12 + Month(dEnd) - Month(dStart) + 1
+    If StatsMonthCount < 1 Then StatsMonthCount = 1
+End Function
+
+' Feuille de synthese : tableau (1 To nRows, 1 To STATS_SUM_COLS).
+' Lignes fixes : STATS_ROW_NATURE (reunions par nature), STATS_ROW_EXCL
+' (elements ecartes), STATS_ROW_MONTH (detail par mois, nMonths lignes puis
+' un total), puis quatre lignes de rappel des regles.
+Private Function StatsSummaryGrid(ByVal dStart As Date, ByVal dEnd As Date, ByVal cnt As Object, _
+                                  ByVal calPath As String, ByRef nRows As Long, ByRef nMonths As Long) As Variant
+    Dim grid() As Variant
+    Dim r As Long, m As Long, c As Long, y As Long
+    Dim yy As Long, mm As Long
+    Dim nYears As Long, yOff As Long, yRow As Long
+    Dim monthKey As String
+    Dim cntInt As Double, cntExt As Double, hrsInt As Double, hrsExt As Double
+
+    nMonths = StatsMonthCount(dStart, dEnd)
+    ' Tableau par annee (v13.6) : seulement si la periode en couvre plusieurs.
+    nYears = StatsYearCount(dStart, dEnd)
+    yOff = 0
+    If nYears > 1 Then yOff = nYears + 2
+    nRows = STATS_ROW_MONTH + nMonths + 6 + yOff
+    ReDim grid(1 To nRows, 1 To STATS_SUM_COLS)
+
+    cntInt = StatsGet(cnt, "INT_N")
+    cntExt = StatsGet(cnt, "EXT_N")
+    hrsInt = StatsHours(cnt, "INT_MIN")
+    hrsExt = StatsHours(cnt, "EXT_MIN")
+
+    grid(1, 1) = T("R~eunions internes et externes", "Internal and external meetings")
+    grid(2, 1) = T("P~eriode", "Period")
+    grid(2, 2) = StatsFmtDate(dStart) & " - " & StatsFmtDate(dEnd)
+    grid(3, 1) = T("Calendrier", "Calendar")
+    grid(3, 2) = calPath
+    grid(4, 1) = T("Produit le", "Produced on")
+    grid(4, 2) = Now
+    grid(4, 3) = "ClassicOutlook-Toolkit, modMeetingColor " & MOD_VERSION
+    If StatsGet(cnt, "TRUNC") > 0 Then
+        grid(5, 1) = T("ATTENTION : r~esultat partiel, lecture arr~xt~ee au ", _
+                       "WARNING: partial result, reading stopped on ") & _
+                     StatsFmtDate(CDate(StatsGet(cnt, "LAST_DAY")))
+    End If
+
+    r = STATS_ROW_NATURE
+    grid(r, 1) = T("Nature", "Kind")
+    grid(r, 2) = T("R~eunions", "Meetings")
+    grid(r, 3) = T("Heures", "Hours")
+    grid(r, 4) = T("Part des r~eunions", "Share of meetings")
+    grid(r, 5) = T("Part des heures", "Share of hours")
+    grid(r + 1, 1) = T("Internes", "Internal")
+    grid(r + 1, 2) = cntInt
+    grid(r + 1, 3) = hrsInt
+    grid(r + 2, 1) = T("Externes", "External")
+    grid(r + 2, 2) = cntExt
+    grid(r + 2, 3) = hrsExt
+    grid(r + 3, 1) = T("Total", "Total")
+    grid(r + 3, 2) = cntInt + cntExt
+    grid(r + 3, 3) = hrsInt + hrsExt
+    ' Origine des reunions comptees (v13.7), a droite du tableau.
+    grid(r, 6) = T("Origine", "Origin")
+    grid(r, 7) = T("R~eunions", "Meetings")
+    grid(r, 8) = T("Part", "Share")
+    grid(r + 1, 6) = T("Organis~ees par moi", "Organised by me")
+    grid(r + 1, 7) = StatsGet(cnt, "ORG_N")
+    grid(r + 2, 6) = T("Re~cues (invitations)", "Received (invitations)")
+    grid(r + 2, 7) = cntInt + cntExt - StatsGet(cnt, "ORG_N")
+    If cntInt + cntExt > 0 Then
+        grid(r + 1, 8) = StatsGet(cnt, "ORG_N") / (cntInt + cntExt)
+        grid(r + 2, 8) = 1 - StatsGet(cnt, "ORG_N") / (cntInt + cntExt)
+    End If
+    If cntInt + cntExt > 0 Then
+        grid(r + 1, 4) = cntInt / (cntInt + cntExt)
+        grid(r + 2, 4) = cntExt / (cntInt + cntExt)
+    End If
+    If hrsInt + hrsExt > 0 Then
+        grid(r + 1, 5) = hrsInt / (hrsInt + hrsExt)
+        grid(r + 2, 5) = hrsExt / (hrsInt + hrsExt)
+    End If
+    grid(r + 5, 1) = T("Travail sur dossier (cr~eneaux sans invit~e, avec ~etiquette)", _
+                       "Work on a project (slots without attendee, tagged)")
+    grid(r + 5, 2) = StatsGet(cnt, "WORK_N")
+    grid(r + 5, 3) = StatsHours(cnt, "WORK_MIN")
+    grid(r + 6, 1) = T("Autres cr~eneaux sans invit~e", "Other slots without attendee")
+    grid(r + 6, 2) = StatsGet(cnt, "SOLO_N") - StatsGet(cnt, "WORK_N")
+    grid(r + 6, 3) = StatsHours(cnt, "SOLO_MIN") - StatsHours(cnt, "WORK_MIN")
+
+    r = STATS_ROW_EXCL
+    grid(r, 1) = T("~Ecart~es du comptage", "Left out of the count")
+    grid(r, 2) = T("Nombre", "Count")
+    grid(r + 1, 1) = T("Priv~es ou confidentiels", "Private or confidential")
+    grid(r + 1, 2) = StatsGet(cnt, "X_PRIVE")
+    grid(r + 2, 1) = T("Annul~es", "Cancelled")
+    grid(r + 2, 2) = StatsGet(cnt, "X_ANNUL")
+    grid(r + 3, 1) = T("Refus~es", "Declined")
+    grid(r + 3, 2) = StatsGet(cnt, "X_REFUS")
+    grid(r + 4, 1) = T("Provisoires", "Tentative")
+    grid(r + 4, 2) = StatsGet(cnt, "X_PROV")
+    grid(r + 5, 1) = T("Sans r~eponse", "Not responded")
+    grid(r + 5, 2) = StatsGet(cnt, "X_SANSREP")
+    grid(r + 6, 1) = T("Jours d'absence", "Days of absence")
+    grid(r + 6, 2) = StatsGet(cnt, "X_ABSENCE")
+    grid(r + 7, 1) = T("Journ~ees enti~fres (ou 23 h 30 et plus)", "All-day (or 23.5 h and more)")
+    grid(r + 7, 2) = StatsGet(cnt, "X_24H")
+    grid(r + 8, 1) = T("Dur~ee nulle", "Zero duration")
+    grid(r + 8, 2) = StatsGet(cnt, "X_NULLE")
+    grid(r + 9, 1) = T("Cat~egorie personnelle", "Personal category")
+    grid(r + 9, 2) = StatsGet(cnt, "X_PERSO")
+    grid(r + 10, 1) = T("~El~ements techniques", "Technical items")
+    grid(r + 10, 2) = StatsGet(cnt, "X_TECH")
+    grid(r + 11, 1) = T("Illisibles", "Unreadable")
+    grid(r + 11, 2) = StatsGet(cnt, "X_ERR")
+
+    r = STATS_ROW_MONTH
+    grid(r, 1) = T("Mois", "Month")
+    grid(r, 2) = T("Internes", "Internal")
+    grid(r, 3) = T("Heures internes", "Internal hours")
+    grid(r, 4) = T("Externes", "External")
+    grid(r, 5) = T("Heures externes", "External hours")
+    grid(r, 6) = T("Total", "Total")
+    grid(r, 7) = T("Heures", "Hours")
+    grid(r, 8) = T("Heures sur dossier", "Hours on projects")
+    For m = 0 To nMonths - 1
+        yy = Year(dStart) + (Month(dStart) - 1 + m) \ 12
+        mm = (Month(dStart) - 1 + m) Mod 12 + 1
+        monthKey = StatsMonthKey(yy, mm)
+        grid(r + 1 + m, 1) = DateSerial(yy, mm, 1)
+        grid(r + 1 + m, 2) = StatsGet(cnt, "INT_N|" & monthKey)
+        grid(r + 1 + m, 3) = StatsHours(cnt, "INT_MIN|" & monthKey)
+        grid(r + 1 + m, 4) = StatsGet(cnt, "EXT_N|" & monthKey)
+        grid(r + 1 + m, 5) = StatsHours(cnt, "EXT_MIN|" & monthKey)
+        grid(r + 1 + m, 6) = StatsGet(cnt, "INT_N|" & monthKey) + StatsGet(cnt, "EXT_N|" & monthKey)
+        grid(r + 1 + m, 7) = StatsHours(cnt, "INT_MIN|" & monthKey) + StatsHours(cnt, "EXT_MIN|" & monthKey)
+        grid(r + 1 + m, 8) = StatsHours(cnt, "WORK_MIN|" & monthKey)
+    Next m
+    r = STATS_ROW_MONTH + nMonths + 1
+    grid(r, 1) = T("Total", "Total")
+    grid(r, 2) = cntInt
+    grid(r, 3) = hrsInt
+    grid(r, 4) = cntExt
+    grid(r, 5) = hrsExt
+    grid(r, 6) = cntInt + cntExt
+    grid(r, 7) = hrsInt + hrsExt
+    grid(r, 8) = StatsHours(cnt, "WORK_MIN")
+
+    ' Par annee : memes colonnes, sommes des lignes de mois.
+    If nYears > 1 Then
+        grid(r + 2, 1) = T("Ann~ee", "Year")
+        For c = 2 To STATS_SUM_COLS
+            grid(r + 2, c) = grid(STATS_ROW_MONTH, c)
+        Next c
+        For y = 0 To nYears - 1
+            grid(r + 3 + y, 1) = Year(dStart) + y
+            For c = 2 To STATS_SUM_COLS
+                grid(r + 3 + y, c) = 0
+            Next c
+        Next y
+        For m = 0 To nMonths - 1
+            yRow = r + 3 + (Month(dStart) - 1 + m) \ 12
+            For c = 2 To STATS_SUM_COLS
+                grid(yRow, c) = grid(yRow, c) + grid(STATS_ROW_MONTH + 1 + m, c)
+            Next c
+        Next m
+        r = r + yOff
+    End If
+
+    grid(r + 2, 1) = T("Interne / externe : couleur pos~ee par le toolkit sur le rendez-vous ; ~a d~efaut, m~xme r~fgle (un participant externe suffit).", _
+                       "Internal / external: colour set by the toolkit on the appointment; otherwise the same rule (one external attendee is enough).")
+    grid(r + 3, 1) = T("Compt~ees : r~eunions accept~ees ou organis~ees par moi. Un cr~eneau sans invit~e n'est pas une r~eunion ; avec une ~etiquette de dossier, c'est du travail sur dossier.", _
+                       "Counted: meetings I accepted or organised. A slot without attendee is not a meeting; with a project tag, it is work on a project.")
+    grid(r + 4, 1) = T("Jour d'absence : au moins 7 h en Absent entre 9 h et 18 h ; les autres rendez-vous de ce jour sont ~ecart~es.", _
+                       "Day of absence: at least 7 h shown as Out of office between 9:00 and 18:00; the other appointments of that day are left out.")
+    grid(r + 5, 1) = T("Heures : dur~ees r~eelles des rendez-vous (pas d'arrondi ~a la demi-heure).", _
+                       "Hours: actual duration of the appointments (not rounded to the half hour).")
+    StatsSummaryGrid = grid
+End Function
+
+' Feuille des organisations externes : domaine, reunions, heures ; les plus
+' vues d'abord (puis les heures, puis le nom). STATS_MAX_ORGS lignes au plus.
+Private Function StatsOrgGrid(ByVal orgN As Object, ByVal orgMin As Object, ByRef nRows As Long) As Variant
+    Dim grid() As Variant
+    Dim names() As String
+    Dim n As Long, i As Long, j As Long, best As Long
+    Dim k As Variant
+    Dim tmp As String
+    Dim shown As Long
+
+    n = orgN.count
+    shown = n
+    If shown > STATS_MAX_ORGS Then shown = STATS_MAX_ORGS
+    nRows = shown + 1
+    If nRows < 2 Then nRows = 2
+    ReDim grid(1 To nRows, 1 To STATS_ORG_COLS)
+    grid(1, 1) = T("Organisation (domaine)", "Organisation (domain)")
+    grid(1, 2) = T("R~eunions externes", "External meetings")
+    grid(1, 3) = T("Heures", "Hours")
+    If n = 0 Then
+        grid(2, 1) = T("(aucune)", "(none)")
+        StatsOrgGrid = grid
+        Exit Function
+    End If
+
+    ReDim names(1 To n)
+    i = 0
+    For Each k In orgN.Keys
+        i = i + 1
+        names(i) = CStr(k)
+    Next k
+    ' tri par selection : n est petit (quelques centaines de domaines)
+    For i = 1 To shown
+        best = i
+        For j = i + 1 To n
+            If StatsOrgBefore(names(j), names(best), orgN, orgMin) Then best = j
+        Next j
+        If best <> i Then
+            tmp = names(i)
+            names(i) = names(best)
+            names(best) = tmp
+        End If
+        grid(i + 1, 1) = names(i)
+        grid(i + 1, 2) = StatsGet(orgN, names(i))
+        grid(i + 1, 3) = StatsGet(orgMin, names(i)) / 60
+    Next i
+    StatsOrgGrid = grid
+End Function
+
+' Ordre des organisations : plus de reunions, puis plus d'heures, puis nom.
+Private Function StatsOrgBefore(ByVal x As String, ByVal y As String, _
+                                ByVal orgN As Object, ByVal orgMin As Object) As Boolean
+    Dim nx As Double, ny As Double
+    nx = StatsGet(orgN, x)
+    ny = StatsGet(orgN, y)
+    If nx <> ny Then
+        StatsOrgBefore = (nx > ny)
+        Exit Function
+    End If
+    nx = StatsGet(orgMin, x)
+    ny = StatsGet(orgMin, y)
+    If nx <> ny Then
+        StatsOrgBefore = (nx > ny)
+        Exit Function
+    End If
+    StatsOrgBefore = (StrComp(x, y, vbTextCompare) < 0)
+End Function
+
+' Feuille de la liste : une ligne par element lu (sauf prives et elements
+' techniques, comptes dans la synthese seulement).
+Private Function StatsListGrid(ByVal rowList As Collection, ByRef nRows As Long) As Variant
+    Dim grid() As Variant
+    Dim i As Long, c As Long
+    Dim oneRow As Variant
+    nRows = rowList.count + 1
+    ReDim grid(1 To nRows, 1 To STATS_LIST_COLS)
+    grid(1, 1) = T("D~ebut", "Start")
+    grid(1, 2) = T("Dur~ee (h)", "Duration (h)")
+    grid(1, 3) = T("Objet", "Subject")
+    grid(1, 4) = T("Nature", "Kind")
+    grid(1, 5) = T("Compt~ee", "Counted")
+    grid(1, 6) = T("Motif", "Reason")
+    grid(1, 7) = T("Organisations externes", "External organisations")
+    grid(1, 8) = T("R~eponse", "Response")
+    grid(1, 9) = T("S~erie", "Series")
+    i = 1
+    For Each oneRow In rowList
+        i = i + 1
+        For c = 1 To STATS_LIST_COLS
+            grid(i, c) = oneRow(c - 1)
+        Next c
+    Next oneRow
+    StatsListGrid = grid
+End Function
+
+' Adresse A1 d'un rectangle (colonnes A a Z).
+Private Function StatsAddr(ByVal r1 As Long, ByVal c1 As Long, ByVal r2 As Long, ByVal c2 As Long) As String
+    StatsAddr = Chr$(64 + c1) & CStr(r1) & ":" & Chr$(64 + c2) & CStr(r2)
+End Function
+
+Private Function StatsOutputFolder() As String
+    On Error Resume Next
+    Dim p As String, found As String
+    p = ""
+    p = modConfig.MacroVBADir()
+    ' Dir$ peut lever une erreur (chemin reseau absent...) : son resultat
+    ' passe par une variable, jamais directement dans un If.
+    found = ""
+    If Len(p) > 0 Then found = Dir$(p, vbDirectory)
+    If Len(found) = 0 Then
+        p = ""
+        p = modConfig.DesktopPath()
+    End If
+    If Right$(p, 1) = "\" Then p = Left$(p, Len(p) - 1)
+    Err.Clear
+    StatsOutputFolder = p
+End Function
+
+'-----------------------------------------------------------------------------
+' Graphiques (v13.6), a la maniere du rapport des statistiques emails :
+'   1. reunions par mois (internes / externes, colonnes empilees) ;
+'   2. heures par mois (internes, externes, travail sur dossier) ;
+'   3. part internes / externes sur la periode (secteurs) ;
+'   4. part organisees par moi / recues (secteurs) ;
+'   5. dix premieres organisations externes (barres) ;
+'   6. reunions par annee, si la periode couvre plusieurs annees.
+' Les series pointent sur les cellules des feuilles de donnees. Renvoie le
+' nombre de graphiques faits ; wanted = nombre attendu. nOrgRows = lignes
+' de la feuille des organisations, en-tete compris (0 : aucune).
+'-----------------------------------------------------------------------------
+Private Function StatsBuildCharts(ByVal wsCharts As Object, ByVal wsSum As Object, ByVal wsOrg As Object, _
+                                  ByVal cnt As Object, ByVal nMonths As Long, ByVal nYears As Long, _
+                                  ByVal nOrgRows As Long, ByRef wanted As Long) As Long
+    On Error Resume Next
+    Dim cht As Object
+    Dim made As Long, slot As Long
+    Dim r1 As Long, r2 As Long, lastOrg As Long
+    Dim catAddr As String
+    made = 0
+    slot = 0
+    wanted = 0
+    r1 = STATS_ROW_MONTH + 1
+    r2 = STATS_ROW_MONTH + nMonths
+    catAddr = StatsAddr(r1, 1, r2, 1)
+
+    ' 1. Reunions par mois
+    wanted = wanted + 1
+    Set cht = StatsNewChart(wsCharts, slot, 52, T("R~eunions par mois", "Meetings per month"))
+    slot = slot + 1
+    If Not cht Is Nothing Then
+        StatsAddSeries cht, T("Internes", "Internal"), wsSum, StatsAddr(r1, 2, r2, 2), catAddr
+        StatsAddSeries cht, T("Externes", "External"), wsSum, StatsAddr(r1, 4, r2, 4), catAddr
+        StatsMonthAxis cht
+        made = made + 1
+    End If
+
+    ' 2. Heures par mois
+    wanted = wanted + 1
+    Set cht = StatsNewChart(wsCharts, slot, 52, T("Heures par mois (total du mois)", "Hours per month (monthly total)"))
+    slot = slot + 1
+    If Not cht Is Nothing Then
+        StatsAddSeries cht, T("R~eunions internes", "Internal meetings"), wsSum, StatsAddr(r1, 3, r2, 3), catAddr
+        StatsAddSeries cht, T("R~eunions externes", "External meetings"), wsSum, StatsAddr(r1, 5, r2, 5), catAddr
+        StatsAddSeries cht, T("Travail sur dossier", "Work on projects"), wsSum, StatsAddr(r1, 8, r2, 8), catAddr
+        StatsMonthAxis cht
+        StatsHoursAxis cht
+        made = made + 1
+    End If
+
+    ' 3. Part internes / externes sur la periode (rien a montrer sans reunion)
+    If StatsGet(cnt, "INT_N") + StatsGet(cnt, "EXT_N") > 0 Then
+        wanted = wanted + 1
+        Set cht = StatsNewChart(wsCharts, slot, 5, T("R~eunions sur la p~eriode", "Meetings over the period"))
+        slot = slot + 1
+        If Not cht Is Nothing Then
+            StatsAddSeries cht, T("R~eunions", "Meetings"), wsSum, _
+                StatsAddr(STATS_ROW_NATURE + 1, 2, STATS_ROW_NATURE + 2, 2), _
+                StatsAddr(STATS_ROW_NATURE + 1, 1, STATS_ROW_NATURE + 2, 1)
+            StatsPercentLabels cht
+            made = made + 1
+        End If
+        ' 4. Organisees par moi / recues
+        wanted = wanted + 1
+        Set cht = StatsNewChart(wsCharts, slot, 5, T("R~eunions organis~ees par moi / re~cues", "Meetings organised by me / received"))
+        slot = slot + 1
+        If Not cht Is Nothing Then
+            StatsAddSeries cht, T("R~eunions", "Meetings"), wsSum, _
+                StatsAddr(STATS_ROW_NATURE + 1, 7, STATS_ROW_NATURE + 2, 7), _
+                StatsAddr(STATS_ROW_NATURE + 1, 6, STATS_ROW_NATURE + 2, 6)
+            StatsPercentLabels cht
+            made = made + 1
+        End If
+    End If
+
+    ' 5. Dix premieres organisations externes
+    If nOrgRows >= 2 Then
+        lastOrg = nOrgRows
+        If lastOrg > 11 Then lastOrg = 11
+        wanted = wanted + 1
+        Set cht = StatsNewChart(wsCharts, slot, 57, T("Organisations externes les plus vues (d'apr~fs l'adresse e-mail des participants)", "Most frequent external organisations (from the attendees' e-mail addresses)"))
+        slot = slot + 1
+        If Not cht Is Nothing Then
+            StatsAddSeries cht, T("R~eunions", "Meetings"), wsOrg, StatsAddr(2, 2, lastOrg, 2), StatsAddr(2, 1, lastOrg, 1)
+            cht.HasLegend = False
+            cht.Axes(1).ReversePlotOrder = True
+            made = made + 1
+        End If
+    End If
+
+    ' 6. Reunions par annee
+    If nYears > 1 Then
+        r1 = STATS_ROW_MONTH + nMonths + 4
+        r2 = r1 + nYears - 1
+        wanted = wanted + 1
+        Set cht = StatsNewChart(wsCharts, slot, 52, T("R~eunions par ann~ee", "Meetings per year"))
+        slot = slot + 1
+        If Not cht Is Nothing Then
+            StatsAddSeries cht, T("Internes", "Internal"), wsSum, StatsAddr(r1, 2, r2, 2), StatsAddr(r1, 1, r2, 1)
+            StatsAddSeries cht, T("Externes", "External"), wsSum, StatsAddr(r1, 4, r2, 4), StatsAddr(r1, 1, r2, 1)
+            made = made + 1
+        End If
+    End If
+    Err.Clear
+    StatsBuildCharts = made
+End Function
+
+' Un graphique vide, a l'emplacement slot (deux par rangee). Nothing si
+' Excel le refuse.
+Private Function StatsNewChart(ByVal ws As Object, ByVal slot As Long, ByVal chartType As Long, _
+                               ByVal chartTitle As String) As Object
+    Set StatsNewChart = Nothing
+    On Error GoTo Done
+    Dim co As Object, cht As Object
+    Dim guard As Long
+    Set co = ws.ChartObjects.Add(10 + (slot Mod 2) * 500, 10 + (slot \ 2) * 300, 480, 280)
+    Set cht = co.Chart
+    cht.ChartType = chartType
+    ' Excel peut pre-remplir un graphique neuf : series retirees.
+    guard = 0
+    Do While cht.SeriesCollection.count > 0 And guard < 20
+        guard = guard + 1
+        cht.SeriesCollection.Item(1).Delete
+    Loop
+    cht.HasTitle = True
+    cht.ChartTitle.Text = chartTitle
+    cht.HasLegend = True
+    Set StatsNewChart = cht
+Done:
+End Function
+
+' Une serie : nom, valeurs et libelles pris dans la feuille ws.
+Private Sub StatsAddSeries(ByVal cht As Object, ByVal seriesName As String, ByVal ws As Object, _
+                           ByVal valuesAddr As String, ByVal labelsAddr As String)
+    On Error Resume Next
+    Dim ser As Object
+    Set ser = Nothing
+    Set ser = cht.SeriesCollection.NewSeries
+    If ser Is Nothing Then
+        Err.Clear
+        Exit Sub
+    End If
+    ser.Name = seriesName
+    ser.Values = ws.Range(valuesAddr)
+    ser.XValues = ws.Range(labelsAddr)
+    Err.Clear
+End Sub
+
+' Axe des mois : un libelle court par mois ("01/26", sur une ligne), pas une
+' echelle de dates.
+Private Sub StatsMonthAxis(ByVal cht As Object)
+    On Error Resume Next
+    cht.Axes(1).CategoryType = 2
+    cht.Axes(1).TickLabels.NumberFormat = "mm/yy"
+    Err.Clear
+End Sub
+
+' Echelle des heures en heures entieres. Sans cela l'axe herite du format
+' "0.0" des cellules, qu'un Excel francais lit sur un graphique comme
+' "chiffre, point, chiffre" : 50 heures s'affichaient "5.0".
+Private Sub StatsHoursAxis(ByVal cht As Object)
+    On Error Resume Next
+    cht.Axes(2).TickLabels.NumberFormat = "0"
+    Err.Clear
+End Sub
+
+' Secteurs : nombre et pourcentage sur chaque part.
+Private Sub StatsPercentLabels(ByVal cht As Object)
+    On Error Resume Next
+    Dim ser As Object
+    Set ser = Nothing
+    Set ser = cht.SeriesCollection.Item(1)
+    If ser Is Nothing Then
+        Err.Clear
+        Exit Sub
+    End If
+    ser.HasDataLabels = True
+    ser.DataLabels.ShowValue = True
+    ser.DataLabels.ShowPercentage = True
+    Err.Clear
+End Sub
+
+'-----------------------------------------------------------------------------
+' Classeur Excel (instance a part, comme le rapport des statistiques emails) :
+' trois feuilles de donnees ecrites chacune d'un bloc, une de graphiques, puis enregistrement dans Sorties
+' (Stats_Reunions_AAAAMMJJ_HHMMSS.xlsx) et affichage. Les colonnes de texte
+' sont mises au format Texte AVANT l'ecriture : un objet de rendez-vous qui
+' commence par = + - @ n'est jamais lu comme une formule.
+' True : classeur a l'ecran (filePath vide s'il n'a pas pu etre enregistre :
+' il reste ouvert, a enregistrer a la main). False : rien a l'ecran,
+' errText dit pourquoi.
+'-----------------------------------------------------------------------------
+Private Function StatsWriteWorkbook(ByVal dStart As Date, ByVal dEnd As Date, ByVal cnt As Object, _
+                                    ByVal orgN As Object, ByVal orgMin As Object, _
+                                    ByVal rowList As Collection, ByVal calPath As String, _
+                                    ByRef filePath As String, ByRef errText As String) As Boolean
+    StatsWriteWorkbook = False
+    filePath = ""
+    errText = ""
+
+    Dim xlApp As Object, xlWB As Object, wsList As Object
+    Dim ws As Object
+    Dim grid As Variant
+    Dim nRows As Long, nMonths As Long, r As Long
+    Dim nYears As Long, nOrgRows As Long, chartsMade As Long, chartsWanted As Long
+
+    On Error GoTo ErrH
+    Set xlApp = CreateObject("Excel.Application")
+    xlApp.Visible = False
+    xlApp.DisplayAlerts = False
+    Set xlWB = xlApp.Workbooks.Add
+    On Error Resume Next
+    xlApp.ScreenUpdating = False
+    On Error GoTo ErrH
+
+    Set wsList = xlWB.Worksheets
+    Do While wsList.count < 4
+        wsList.Add
+    Loop
+
+    ' --- 1. Synthese ---
+    Set ws = wsList.Item(1)
+    ws.Name = T("Synth~fse", "Summary")
+    grid = StatsSummaryGrid(dStart, dEnd, cnt, calPath, nRows, nMonths)
+    ws.Range(StatsAddr(1, 1, nRows, STATS_SUM_COLS)).Value = grid
+    ws.Range("A:A").ColumnWidth = 42
+    ws.Range("B:H").ColumnWidth = 17
+    ws.Range("F:F").ColumnWidth = 24
+    ws.Range("B4").NumberFormat = "dd/mm/yyyy hh:mm"
+    ws.Range("B2:B4").HorizontalAlignment = -4131
+    r = STATS_ROW_NATURE
+    ws.Range(StatsAddr(r + 1, 3, r + 6, 3)).NumberFormat = "0.0"
+    ws.Range(StatsAddr(r + 1, 4, r + 2, 5)).NumberFormat = "0%"
+    ws.Range(StatsAddr(r + 1, 8, r + 2, 8)).NumberFormat = "0%"
+    r = STATS_ROW_MONTH
+    ws.Range(StatsAddr(r + 1, 1, r + nMonths, 1)).NumberFormat = "mmmm yyyy"
+    ws.Range(StatsAddr(r + 1, 1, r + nMonths, 1)).HorizontalAlignment = -4131
+    ws.Range(StatsAddr(r + 1, 3, r + nMonths + 1, 3)).NumberFormat = "0.0"
+    ws.Range(StatsAddr(r + 1, 5, r + nMonths + 1, 5)).NumberFormat = "0.0"
+    ws.Range(StatsAddr(r + 1, 7, r + nMonths + 1, 8)).NumberFormat = "0.0"
+    nYears = StatsYearCount(dStart, dEnd)
+    If nYears > 1 Then
+        ws.Range(StatsAddr(r + nMonths + 4, 3, r + nMonths + 3 + nYears, 3)).NumberFormat = "0.0"
+        ws.Range(StatsAddr(r + nMonths + 4, 5, r + nMonths + 3 + nYears, 5)).NumberFormat = "0.0"
+        ws.Range(StatsAddr(r + nMonths + 4, 7, r + nMonths + 3 + nYears, 8)).NumberFormat = "0.0"
+        ws.Range(StatsAddr(r + nMonths + 4, 1, r + nMonths + 3 + nYears, 1)).HorizontalAlignment = -4131
+        ws.Range(StatsAddr(r + nMonths + 3, 1, r + nMonths + 3, STATS_SUM_COLS)).Font.Bold = True
+    End If
+    ws.Range("A1").Font.Bold = True
+    ws.Range("A1").Font.Size = 14
+    If StatsGet(cnt, "TRUNC") > 0 Then ws.Range("A5").Font.Bold = True
+    ws.Range(StatsAddr(STATS_ROW_NATURE, 1, STATS_ROW_NATURE, STATS_SUM_COLS)).Font.Bold = True
+    ws.Range(StatsAddr(STATS_ROW_NATURE + 3, 1, STATS_ROW_NATURE + 3, STATS_SUM_COLS)).Font.Bold = True
+    ws.Range(StatsAddr(STATS_ROW_EXCL, 1, STATS_ROW_EXCL, STATS_SUM_COLS)).Font.Bold = True
+    ws.Range(StatsAddr(r, 1, r, STATS_SUM_COLS)).Font.Bold = True
+    ws.Range(StatsAddr(r + nMonths + 1, 1, r + nMonths + 1, STATS_SUM_COLS)).Font.Bold = True
+
+    ' --- 2. Organisations externes (3e feuille) ---
+    Set ws = wsList.Item(3)
+    ws.Name = T("Organisations", "Organisations")
+    ws.Range("A:A").NumberFormat = "@"
+    grid = StatsOrgGrid(orgN, orgMin, nRows)
+    ws.Range(StatsAddr(1, 1, nRows, STATS_ORG_COLS)).Value = grid
+    nOrgRows = nRows
+    ws.Range("A:A").ColumnWidth = 40
+    ws.Range("B:C").ColumnWidth = 18
+    ws.Range(StatsAddr(2, 3, nRows, 3)).NumberFormat = "0.0"
+    ws.Range(StatsAddr(1, 1, 1, STATS_ORG_COLS)).Font.Bold = True
+
+    ' --- 3. Liste des rendez-vous lus (4e feuille) ---
+    Set ws = wsList.Item(4)
+    ws.Name = T("R~eunions", "Meetings")
+    ws.Range("C:I").NumberFormat = "@"
+    grid = StatsListGrid(rowList, nRows)
+    ws.Range(StatsAddr(1, 1, nRows, STATS_LIST_COLS)).Value = grid
+    ws.Range(StatsAddr(1, 1, nRows, 1)).NumberFormat = "dd/mm/yyyy hh:mm"
+    ws.Range(StatsAddr(1, 2, nRows, 2)).NumberFormat = "0.00"
+    ws.Range("A:A").ColumnWidth = 17
+    ws.Range("B:B").ColumnWidth = 10
+    ws.Range("C:C").ColumnWidth = 60
+    ws.Range("D:E").ColumnWidth = 11
+    ws.Range("F:F").ColumnWidth = 24
+    ws.Range("G:G").ColumnWidth = 45
+    ws.Range("H:H").ColumnWidth = 14
+    ws.Range("I:I").ColumnWidth = 7
+    ws.Range(StatsAddr(1, 1, 1, STATS_LIST_COLS)).Font.Bold = True
+    On Error Resume Next
+    ws.Range(StatsAddr(1, 1, nRows, STATS_LIST_COLS)).AutoFilter
+    On Error GoTo ErrH
+
+    ' --- 4. Graphiques (2e feuille, v13.6). Un graphique refuse par Excel
+    ' n'empeche ni les autres ni le classeur : ligne au journal.
+    Set ws = wsList.Item(2)
+    ws.Name = T("Graphiques", "Charts")
+    If orgN.count = 0 Then nOrgRows = 0
+    chartsWanted = 0
+    chartsMade = StatsBuildCharts(ws, wsList.Item(1), wsList.Item(3), cnt, nMonths, nYears, nOrgRows, chartsWanted)
+    If chartsMade < chartsWanted Then
+        modDebugLog.DError MOD_NAME, "MeetingStats : graphiques " & chartsMade & " sur " & chartsWanted
+    End If
+
+    ' --- Enregistrement : un echec laisse le classeur ouvert, a enregistrer
+    ' a la main (rien n'est perdu).
+    Dim outDir As String, target As String
+    outDir = StatsOutputFolder()
+    target = outDir & "\Stats_Reunions_" & Format$(Now, "yyyymmdd_hhnnss") & ".xlsx"
+    On Error Resume Next
+    Err.Clear
+    xlWB.SaveAs target, 51
+    If Err.Number = 0 Then
+        filePath = target
+    Else
+        errText = "enregistrement refuse (" & Err.Number & " - " & Err.Description & ")"
+        Err.Clear
+    End If
+
+    ' --- Affichage (toujours sous On Error Resume Next : esthetique) ---
+    xlApp.ScreenUpdating = True
+    xlApp.DisplayAlerts = True
+    xlApp.Visible = True
+    xlApp.UserControl = True
+    wsList.Item(4).Activate
+    xlApp.ActiveWindow.SplitRow = 1
+    xlApp.ActiveWindow.FreezePanes = True
+    wsList.Item(1).Activate
+    Err.Clear
+    StatsWriteWorkbook = True
+    Exit Function
+
+ErrH:
+    ' Classeur incomplet : il n'est pas montre. L'instance Excel creee ici
+    ' est refermee ; l'appelant affiche le resume. Resume fait sortir du
+    ' gestionnaire : le menage qui suit a de nouveau sa propre garde (dans
+    ' un gestionnaire actif, On Error Resume Next ne protege plus rien et
+    ' un Close refuse laisserait un Excel invisible ouvert).
+    errText = Err.Number & " - " & Err.Description
+    Resume CleanFail
+CleanFail:
+    On Error Resume Next
+    If Not xlWB Is Nothing Then xlWB.Close False
+    If Not xlApp Is Nothing Then
+        xlApp.DisplayAlerts = True
+        xlApp.Quit
+    End If
+    Set xlWB = Nothing
+    Set xlApp = Nothing
+    Err.Clear
+End Function

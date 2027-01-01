@@ -1,0 +1,809 @@
+Option Explicit
+
+'=============================================================================
+' modDefer v1.22  (2026-12-28)
+' v1.22 (2026-12-28) : VBA en sommeil (Moteur=COM dans config.ini, modConfig
+'   v3.19) : aucune minuterie n'est armee. Seul un clic sur un bouton du ruban
+'   VBA peut encore arriver ici ; un message le dit, une fois par session.
+' v1.21 (2026-12-23) : notifications sans prise de main (modNotify v4.8) et
+'   proposition de suivi par notification (modReplySuspicion v6.0) :
+'   (a) cles LEGERES "ToastWatch" -> modNotify.ToastWatchStep (toutes les
+'       250 ms, seulement pendant l'arrivee d'un toast ou tant qu'un toast a
+'       bouton est affiche ; non notee dans la boite noire), "ToastTest" ->
+'       modNotify.ToastTestStep (essai guide) et "TrackSent" ->
+'       modReplySuspicion.TrackSuggested (bouton Suivre) ;
+'   (b) InTask : une cible est-elle en cours ? (toast arrive de lui-meme, et
+'       non en reponse a une commande) ;
+'   (c) IsFrozen : vrai pendant les 2 minutes qui suivent CancelAll
+'       (PrepareForEdit) et tant que l'editeur VBA est ouvert : modNotify
+'       n'ajoute alors aucune minuterie.
+' v1.20 (2026-12-10) : robustesse 12/2026 (arrets d'Outlook au demarrage ;
+'   constats 3, 4 et 10 de la relecture du 10/12) :
+'   (a) BOITE NOIRE : avant d'executer une cible, Dispatch note sa cle et
+'       l'heure dans le registre (Toolkit\Session\RunningTask) et retire la
+'       marque quand la cible rend la main. Une marque encore la au
+'       demarrage suivant designe la tache pendant laquelle Outlook s'est
+'       arrete (TakeRunningMark, lu par ThisOutlookSession v10.22). Avant :
+'       une tache qui arretait Outlook ne laissait aucune trace (son nom
+'       n'etait ecrit qu'a la fin, si elle avait dure plus d'une seconde).
+'       Cles non notees : Reindex et QMWatch (re-armees par paquets),
+'       StartupConfirm.
+'   (b) AddStrike / HeldTask / ClearTaskStrikes : nombre d'arrets de suite
+'       pendant une meme tache de demarrage (Toolkit\Session\TaskStrikes) ;
+'       a 2, elle reste suspendue jusqu'a ClearTaskStrikes. Une tache qui va
+'       au bout efface ses arrets.
+'   (c) cle LEGERE "SentFile" -> ThisOutlookSession.FileSentItemDeferred :
+'       classement d'un mail envoye hors de l'evenement d'arrivee dans les
+'       Elements envoyes (argument = EntryID).
+'   (d) en-tete : la regle "ne pas modifier le code dans les 4 minutes" est
+'       remplacee par PrepareForEdit avant TOUTE modification.
+'   (e) CancelAll ecrit au journal les cles des minuteries annulees.
+' v1.19 (2026-12-02) : cle "ContactScan" (lourde) -> modContactHarvest.
+'   ContactHarvestRefresh : analyse "Contacts a creer depuis les mails"
+'   demandee par le classeur Nouveaux contacts (bouton Nouvelle analyse),
+'   lancee hors de l'evenement du canal de commandes. Lourde : sa lecture
+'   des boites ne demarre pas a l'interieur d'un autre traitement lourd, et
+'   aucun n'y demarre.
+' v1.18 (2026-11-16) : audit 11/2026 - F10-01, F10-13, F1-06, F1-10 :
+'   (a) "BirthdayView" (mise en place de la vue calendrier, jusqu'a
+'       plusieurs dizaines de secondes) et "SentPrompt" (fenetre de
+'       classement d'un envoye, modale) deviennent LOURDES : elles ne
+'       s'executent plus a l'interieur d'un autre traitement lourd, et
+'       aucun traitement lourd ne demarre pendant qu'elles tournent ;
+'   (b) le report d'un traitement lourd est ecrit au journal (INFO) une
+'       fois par serie de reports, avec le traitement en cours (avant :
+'       niveau TRACE seulement, invisible) ;
+'   (c) cle "CleanFlags" retiree (choix B de F1-06 : purge mensuelle des
+'       drapeaux supprimee) ;
+'   (d) en-tete : delais de demarrage reels ;
+'   (e) integration : cles LEGERES "CalReplay" (rejeu des evenements
+'       calendrier recus pendant la question d'etiquetage, F6-05),
+'       "SnoozeCatchUp" (retour des mails reportes dont le rappel a ete
+'       rate, F3-16) et "StartupConfirm" (demarrage confirme, F10-14) ;
+'       cle "SentPrompt" retiree (F3-06 choix A : plus de fenetre de
+'       classement automatique, commande ThisOutlookSession.FileSentPending
+'       encadree par BeginHeavy / EndHeavy).
+' v1.17 (2026-10-24) : cle "CampaignCmd" (lourde) -> modMailCampaign.
+'   CampaignRunPending : commandes du classeur Campagnes.xlsm (verification,
+'   brouillons, envoi, actualisation des reponses, relances) executees hors
+'   de l'evenement du canal de commandes. Lourde : une lecture des fils de
+'   200 lignes ne doit pas s'imbriquer dans un autre traitement lourd. Les
+'   cles "CampaignNext" (pas d'envoi) et "CampaignSent" (ecriture Excel
+'   apres un envoi) restent legeres.
+' v1.16 (2026-10-05) : cle "DashRefresh" (lourde) -> modMailResponseTracker.
+'   RefreshDashboard : actualisation du suivi des mails demandee par le
+'   classeur Excel (bouton Actualiser), executee en differe.
+' v1.15 (2026-09-24) : PACK v4 - traitements lourds UN PAR UN + duree.
+'   (a) Les differes lourds (CatchUpColor, RemindOverdue, SentCatchUp,
+'       TagPreload, AutoArchive, Reindex, CleanFlags, MonthlyBackup) ne
+'       s'imbriquent plus : si l'un tourne encore (DoEvents, appel COM qui
+'       pompe les messages), l'echeance d'un autre est reportee de 5 s au
+'       lieu de s'executer A L'INTERIEUR du premier. Constat debug.log du
+'       23/09 : rattrapage couleurs, rappel des suivis, envoyes, projets et
+'       archivage emboites les uns dans les autres pendant 5 min 30.
+'       BeginHeavy / EndHeavy : meme garde pour un traitement lourd lance
+'       hors differe (scan de reparation du suivi des mails).
+'   (b) Duree de chaque cible >= 1 s ecrite au journal (INFO) : le coupable
+'       d'un gel se lit directement dans debug.log.
+'   (c) Cles : "Reindex" -> modQuickMove.ReindexStep (reindexation par
+'       paquets) ; nouvelle cle "QMWatch" (surveillance des dossiers).
+' (historique anterieur : modDefer v1.14, 2026-08-19)
+' Purpose (EN): reliable one-shot deferred execution for Outlook VBA.
+'   Outlook has NO Application.OnTime (that is Excel/Word): every such call
+'   raised error 438, swallowed by On Error Resume Next, so every deferred
+'   action in this project silently never ran. modDefer uses a windowless
+'   Win32 SetTimer + an AddressOf callback pumped by the Outlook message
+'   loop - the exact mechanism already validated in production by the
+'   modMsgBoxCustom v2 countdown. Hard-wired dispatch (Application.Run does
+'   not exist in Outlook either).
+'
+' Differe one-shot FIABLE. CONTEXTE : Outlook n'a PAS Application.OnTime
+' (methode Excel/Word). Chaque appel levait l'erreur 438, avalee par les
+' On Error Resume Next : tous les differes du projet etaient morts en
+' silence (prompt QuickMove des envoyes, pop-up ReplySuspicion, archivage
+' et rattrapages au demarrage, re-application duree RDV).
+'
+' USAGE :
+'   modDefer.Arm "UrgentFlush", 2         ' execute la cible dans ~2 s
+'   modDefer.Arm "MeetingAdjust", 1, key  ' avec argument texte
+' Cles connues : voir Dispatch (Select Case en dur - ajouter une Case par
+' nouvelle cible ; pas de resolution par chaine possible sous Outlook).
+'
+' MECANISME : SetTimer(0, 0, ms, AddressOf TimerProc) cree un timer SANS
+' fenetre ; le WM_TIMER est dispatch par la boucle de messages du thread
+' (Outlook pompe en continu ; les dialogs modaux pompent aussi - prouve
+' par le compte a rebours MsgBoxC). One-shot : KillTimer en tete de
+' callback. Plancher 250 ms (piege timing observe par la sonde MsgBoxC).
+'
+' REGLES DE SECURITE :
+'   - TimerProc est un callback systeme : toute erreur non geree = crash
+'     Outlook. Tout est sous On Error Resume Next / erreurs loguees.
+'   - NE PAS recompiler le VBA (Ctrl+S) pendant qu'un timer est arme :
+'     le pointeur AddressOf devient invalide (risque de crash). v1.20 :
+'     attendre 4 minutes apres le lancement d'Outlook NE SUFFIT PAS (le
+'     recalcul leger des suivis garde une minuterie jusqu'a 32 minutes ;
+'     chaque envoi, reception ou fenetre de message en arme d'autres).
+'     REGLE UNIQUE : modDevTools.PrepareForEdit (CancelAll) AVANT toute
+'     modification du code, redemarrage d'Outlook apres. Differes du
+'     demarrage : CatchUpColor 15 s, RemindOverdue 20 s, SentCatchUp 25 s
+'     (90 s apres un arret anormal), TagPreload 45 s, QMWatch 60 s,
+'     AutoArchive 120 s, SnoozeCatchUp 180 s, MonthlyBackup 210 s,
+'     Reindex 240 s, StartupConfirm 250 s.
+'   - Un timer "orphelin" (reset d'etat entre Arm et l'echeance :
+'     dictionnaire vide) est tue puis ignore proprement.
+'
+' v1.5 (2026-07-05) : (a) CancelAll - tue TOUS les timers armes. Mesure
+'   PREVENTIVE avant edition VBE (modDevTools.PrepareForEdit) : un Ctrl+S
+'   invalide les pointeurs AddressOf des timers en attente (crash possible
+'   a l'echeance). Inutile APRES le Ctrl+S : la table est deja perdue.
+'   (b) Dispatch recharge la config (modConfig.EnsureLoaded) avant
+'   d'executer la cible : couvre les cibles qui lisent encore des g_* en
+'   direct apres un reset d'etat.
+' v1.7 (2026-07-10) : cible "TeamsPreClean" ->
+'   modMeetingToAppointment.DelayedTeamsPreClean (retrait des anciens
+'   blocs Teams cites, a l'ouverture d'une reunion en composition).
+' v1.8 (2026-07-11) : cible "ReplyGreeting" ->
+'   modReplyGreeting.InsertGreetingDeferred. La cle REELLEMENT armee par
+'   modReplyGreeting v1 est "ReplyGreeting" ; aucune Case ne la traitait
+'   (l'ancienne cible v1.6 s'appelait "Greeting") : chaque salutation
+'   partait en "Action inconnue" -> fonctionnalite jamais executee.
+' v1.10 (2026-07-15) : cible "CampaignSent" ->
+'   modMailCampaign.CampaignSentFlush (statut Excel "Envoye manuellement"
+'   apres l'envoi MANUEL d'un brouillon de campagne ; armee par
+'   ThisOutlookSession.Application_ItemSend via CampaignOnItemSend).
+' v1.9 (2026-07-11) : cibles "TagPreload" (modProjectTag.InitProjectTag)
+'   et "MonthlyBackup" (modBackupAuto.RunMonthlyBackupIfNeeded) - deux
+'   traitements sortis du chemin SYNCHRONE de Application_Startup :
+'   ouverture Excel du referentiel a +45 s, backup mensuel eventuel a
+'   +210 s (tous les timers restent < 4 min, la regle VBE est inchangee).
+' v1.11 (2026-07-25) : (a) ArmUnique / ArmUniqueMs - arme apres avoir tue tout
+'   timer deja en attente sur la MEME cle. Arm ne dedoublonnait pas :
+'   5 sites arment "MaxWindow", 4 arment "SentPrompt" - deux armements
+'   qui se chevauchent executaient la cible deux fois. Sans effet visible
+'   tant que les cibles sont idempotentes ; obligatoire des qu'une cible
+'   ecrit (Excel, envoi, deplacement). Arm reste inchange pour les cas ou
+'   l'empilement est voulu. (b) Instrumentation de version : MOD_VERSION
+'   + ModVersion(), lues par modMaintenance.MaintModuleVersions.
+' v1.13 (2026-08-18) : cible "InboxFlush" -> modInboxAlert.InboxAlertFlush
+'   (regroupement des alertes nouveau mail par boite ; armee en ArmUniqueMs
+'   a chaque arrivee, un seul toast a l'echeance).
+' v1.14 (2026-08-19) : cible "BirthdayView" ->
+'   ThisOutlookSession.SetupBirthdayViewDeferred (mise en place DIFFEREE de
+'   la vue calendrier des anniversaires, une fois la fenetre calendrier
+'   reellement construite ; argText = numero de tentative).
+' (Historique des versions -> CHANGELOG.)
+'=============================================================================
+
+Private Const MOD_NAME As String = "Defer"
+Private Const MOD_VERSION As String = "v1.22 - 2026-12-28"
+
+Private Declare PtrSafe Function SetTimer Lib "user32" _
+    (ByVal hWnd As LongPtr, ByVal nIDEvent As LongPtr, _
+     ByVal uElapse As Long, ByVal lpTimerFunc As LongPtr) As LongPtr
+Private Declare PtrSafe Function KillTimer Lib "user32" _
+    (ByVal hWnd As LongPtr, ByVal nIDEvent As LongPtr) As Long
+' v1.21 : fenetre de l'editeur VBA (IsFrozen). API passives.
+Private Declare PtrSafe Function FindWindowExW Lib "user32" _
+    (ByVal hWndParent As LongPtr, ByVal hWndChildAfter As LongPtr, _
+     ByVal lpszClass As LongPtr, ByVal lpszWindow As LongPtr) As LongPtr
+Private Declare PtrSafe Function IsWindowVisible Lib "user32" (ByVal hWnd As LongPtr) As Long
+Private Declare PtrSafe Function GetWindowThreadProcessId Lib "user32" _
+    (ByVal hWnd As LongPtr, ByRef lpdwProcessId As Long) As Long
+Private Declare PtrSafe Function GetCurrentProcessId Lib "kernel32" () As Long
+
+' Actions armees : CStr(timerId) -> "Cle|argTexte"
+Private g_Actions As Object   ' Scripting.Dictionary
+
+' v1.15 : garde "un traitement lourd a la fois" (cf. en-tete).
+' v1.17 : + CampaignCmd.
+' v1.18 : + BirthdayView ; - CleanFlags (purge supprimee) ; SentPrompt
+' ajoutee puis retiree avec la cle (F3-06 choix A).
+' v1.19 : + ContactScan.
+Private Const HEAVY_KEYS As String = _
+    "|CatchUpColor|RemindOverdue|SentCatchUp|TagPreload|AutoArchive|Reindex|MonthlyBackup|DashRefresh|CampaignCmd|BirthdayView|ContactScan|"
+Private Const HEAVY_RETRY_SEC As Long = 5
+Private mHeavyDepth As Long
+' v1.18 (F10-13) : traitement lourd en cours (journal des reports) et
+' series de reports en cours : cle -> nombre de reports.
+Private mHeavyName As String
+Private mPostponed As Object   ' Scripting.Dictionary
+
+' v1.20 : BOITE NOIRE. Avant d'executer une cible, Dispatch note sa cle et
+' l'heure dans le registre (SaveSetting : Toolkit\Session\RunningTask =
+' "Cle|aaaa-mm-jj hh:nn:ss") et retire la marque (chaine vide) quand la
+' cible rend la main. Une marque encore presente au demarrage suivant, apres
+' un arret anormal, designe la tache pendant laquelle Outlook s'est arrete.
+' Les taches peuvent s'emboiter (une tache legere pendant une lourde) : la
+' marque de la tache englobante est remise en sortie.
+' Cles NON notees : celles qui se re-arment par paquets (plusieurs echeances
+' par seconde) et la confirmation du demarrage.
+' v1.21 : + ToastWatch (4 echeances par seconde).
+Private Const UNWATCHED_KEYS As String = "|Reindex|QMWatch|StartupConfirm|ToastWatch|"
+Private Const REG_APP As String = "Toolkit"
+Private Const REG_SESSION As String = "Session"
+Private Const REG_RUNNING As String = "RunningTask"
+Private Const REG_STRIKES As String = "TaskStrikes"
+' Nombre d'arrets de suite pendant une meme tache a partir duquel elle reste
+' suspendue (HeldTask) jusqu'a ClearTaskStrikes.
+Private Const STRIKES_HOLD As Long = 2
+Private mRunMark As String          ' marque de la tache en cours ("" = aucune)
+Private mStrikeLoaded As Boolean    ' TaskStrikes lu une fois par session
+Private mStrikeKey As String
+Private mStrikeCount As Long
+' v1.21 : cible en cours (InTask) ; fin de la pause ouverte par CancelAll
+' (IsFrozen), en millisecondes modCommon.TickMs. Le temps d'ouvrir l'editeur
+' VBA : ensuite, c'est sa fenetre qui compte.
+Private mTaskDepth As Long
+Private mFrozenUntilMs As Double
+Private Const FREEZE_MS As Long = 120000
+Private Const VBE_WND_CLASS As String = "wndclass_desked_gsk"
+
+'=============================================================================
+' ModVersion - version REELLEMENT chargee dans le VBE (constante du module,
+' pas config.ini). Lue par modMaintenance.MaintModuleVersions.
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'=============================================================================
+' Arm - planifie une execution one-shot a +seconds secondes.
+' actionKey : cle de Dispatch (en dur). argText : argument optionnel
+' transmis tel quel a la cible (cibles avec parametre uniquement).
+'=============================================================================
+Public Sub Arm(ByVal actionKey As String, ByVal seconds As Long, _
+               Optional ByVal argText As String = "")
+    ' Pack v3 (D5) : Arm delegue a ArmMs (une seule mecanique SetTimer).
+    ArmMs actionKey, seconds * 1000, argText
+End Sub
+
+'=============================================================================
+' ArmMs - identique a Arm mais delai en MILLISECONDES (pour les besoins
+' < 1 s, ex. reactivation de fenetre apres rapatriement). Meme plancher
+' 250 ms. v1.3 (2026-06-17).
+'=============================================================================
+Public Sub ArmMs(ByVal actionKey As String, ByVal milliseconds As Long, _
+                 Optional ByVal argText As String = "")
+    On Error Resume Next
+
+    Dim ms As Long
+    Dim id As LongPtr
+
+    ' v1.22 : le complement C# travaille, le VBA ne programme plus rien.
+    If Not modConfig.EngineIsVba() Then
+        modDebugLog.DInfo MOD_NAME, "VBA en sommeil : '" & actionKey & "' non arme"
+        modConfig.EngineAsleepNotice True
+        Exit Sub
+    End If
+
+    If g_Actions Is Nothing Then Set g_Actions = CreateObject("Scripting.Dictionary")
+
+    ms = milliseconds
+    If ms < 250 Then ms = 250
+
+    id = SetTimer(0, 0, ms, AddressOf TimerProc)
+    If id = 0 Then
+        modDebugLog.DError MOD_NAME, "SetTimer KO pour '" & actionKey & "' - action perdue"
+        Exit Sub
+    End If
+
+    g_Actions(CStr(id)) = actionKey & "|" & argText
+    modDebugLog.DTrace MOD_NAME, "Arme '" & actionKey & "' +" & ms & "ms"
+End Sub
+
+'=============================================================================
+' ArmUnique (v1.11) - comme Arm, mais tue d'abord tout timer deja en
+' attente sur la MEME cle. A utiliser des que la cible n'est pas idempotente
+' (ecriture Excel, envoi, deplacement) ou qu'elle est armee depuis plusieurs
+' sites. L'argText du dernier armement l'emporte.
+'=============================================================================
+Public Sub ArmUnique(ByVal actionKey As String, ByVal seconds As Long, _
+                     Optional ByVal argText As String = "")
+    On Error Resume Next
+    CancelKey actionKey
+    Arm actionKey, seconds, argText
+End Sub
+
+'=============================================================================
+' ArmUniqueMs (v1.11) - variante millisecondes de ArmUnique.
+'=============================================================================
+Public Sub ArmUniqueMs(ByVal actionKey As String, ByVal milliseconds As Long, _
+                       Optional ByVal argText As String = "")
+    On Error Resume Next
+    CancelKey actionKey
+    ArmMs actionKey, milliseconds, argText
+End Sub
+
+'=============================================================================
+' CancelKey (v1.11) - tue les timers en attente sur une cle donnee.
+' Les cles a supprimer sont collectees AVANT suppression : retirer d'un
+' Dictionary pendant l'iteration de ses Keys n'est pas fiable.
+'=============================================================================
+' Pack v3 : annulation publique d'une cle (modMailCampaign.CampaignStop).
+Public Sub Cancel(ByVal actionKey As String)
+    On Error Resume Next
+    CancelKey actionKey
+    ' v1.18 : une serie de reports en cours sur cette cle est close.
+    If Not mPostponed Is Nothing Then
+        If mPostponed.Exists(actionKey) Then mPostponed.Remove actionKey
+    End If
+End Sub
+
+Private Sub CancelKey(ByVal actionKey As String)
+    On Error Resume Next
+    If g_Actions Is Nothing Then Exit Sub
+
+    Dim prefix As String
+    prefix = actionKey & "|"
+
+    Dim doomed As Collection
+    Set doomed = New Collection
+
+    Dim k As Variant
+    For Each k In g_Actions.Keys
+        If Left$(CStr(g_Actions(k)), Len(prefix)) = prefix Then doomed.Add k
+    Next k
+
+    Dim i As Long
+    For i = 1 To doomed.count
+        KillTimer 0, CLngPtr(doomed(i))
+        g_Actions.Remove CStr(doomed(i))
+    Next i
+
+    If doomed.count > 0 Then
+        modDebugLog.DTrace MOD_NAME, "ArmUnique : " & doomed.count & _
+            " timer(s) precedent(s) annule(s) sur '" & actionKey & "'"
+    End If
+End Sub
+
+'=============================================================================
+' CancelAll (v1.5) - tue TOUS les timers armes et vide la table des actions.
+' A appeler AVANT d'editer le code dans le VBE (modDevTools.PrepareForEdit) :
+' un Ctrl+S invalide les pointeurs AddressOf en attente. PREVENTIF seulement
+' (apres le Ctrl+S, la table est deja remise a zero : plus rien a tuer).
+'=============================================================================
+Public Sub CancelAll()
+    On Error Resume Next
+    mFrozenUntilMs = modCommon.TickMs() + FREEZE_MS      ' v1.21 (IsFrozen)
+    If g_Actions Is Nothing Then Exit Sub
+    Dim k As Variant
+    Dim nb As Long
+    ' v1.20 : cles annulees ecrites au journal (une fois chacune).
+    Dim names As String
+    Dim oneKey As String
+    Dim p As Long
+    names = ""
+    For Each k In g_Actions.Keys
+        KillTimer 0, CLngPtr(k)
+        nb = nb + 1
+        oneKey = CStr(g_Actions(k))
+        p = InStr(1, oneKey, "|")
+        If p > 1 Then oneKey = Left$(oneKey, p - 1)
+        If InStr(1, ", " & names & ", ", ", " & oneKey & ", ", vbBinaryCompare) = 0 Then
+            If Len(names) > 0 Then names = names & ", "
+            names = names & oneKey
+        End If
+    Next k
+    g_Actions.RemoveAll
+    If Not mPostponed Is Nothing Then mPostponed.RemoveAll
+    If nb > 0 Then
+        modDebugLog.DInfo MOD_NAME, "CancelAll : " & nb & " timer(s) annule(s) (" & names & ")"
+    Else
+        modDebugLog.DInfo MOD_NAME, "CancelAll : 0 timer(s) annule(s)"
+    End If
+End Sub
+
+'=============================================================================
+' InTask (v1.21) - une cible de Dispatch est-elle en cours d'execution ?
+' IsFrozen (v1.21) - le code est-il en cours de modification ? Vrai pendant
+' FREEZE_MS apres CancelAll (PrepareForEdit) et tant que la fenetre de
+' l'editeur VBA de CE processus est visible. Une minuterie armee a ce moment
+' risque d'echoir apres une recompilation : son adresse n'est plus valable.
+' Ne bloque rien : c'est a l'appelant d'en tenir compte.
+'=============================================================================
+Public Function InTask() As Boolean
+    InTask = (mTaskDepth > 0)
+End Function
+
+Public Function IsFrozen() As Boolean
+    On Error Resume Next
+    IsFrozen = False
+    If mFrozenUntilMs > 0 Then
+        If modCommon.TickMs() < mFrozenUntilMs Then
+            IsFrozen = True
+            Exit Function
+        End If
+        mFrozenUntilMs = 0
+    End If
+
+    Dim h As LongPtr, pid As Long, turn As Long, cls As String
+    cls = VBE_WND_CLASS
+    h = 0
+    For turn = 1 To 20                       ' un editeur VBA par application Office ouverte
+        h = FindWindowExW(0, h, StrPtr(cls), 0)
+        If h = 0 Then Exit For
+        pid = 0
+        GetWindowThreadProcessId h, pid
+        If pid = GetCurrentProcessId() Then
+            IsFrozen = (IsWindowVisible(h) <> 0)
+            Exit For
+        End If
+    Next turn
+    Err.Clear
+End Function
+
+'=============================================================================
+' TimerProc - callback systeme WM_TIMER. BLINDAGE TOTAL OBLIGATOIRE.
+' (AddressOf exige un module standard ; Private suffit, meme module.)
+'=============================================================================
+Private Sub TimerProc(ByVal hWnd As LongPtr, ByVal uMsg As Long, _
+                      ByVal idEvent As LongPtr, ByVal dwTime As Long)
+    On Error Resume Next
+
+    KillTimer 0, idEvent          ' one-shot : tuer AVANT de dispatcher
+
+    Dim packed As String
+    Dim dictKey As String
+    Dim p As Long
+
+    packed = ""
+    If Not g_Actions Is Nothing Then
+        dictKey = CStr(idEvent)
+        If g_Actions.Exists(dictKey) Then
+            packed = CStr(g_Actions(dictKey))
+            g_Actions.Remove dictKey
+        End If
+    End If
+    If Len(packed) = 0 Then Exit Sub   ' timer orphelin (etat reinitialise)
+
+    p = InStr(1, packed, "|")
+    If p = 0 Then Exit Sub
+
+    Dispatch Left$(packed, p - 1), Mid$(packed, p + 1)
+End Sub
+
+'=============================================================================
+' Dispatch - table des cibles (en dur : pas d'Application.Run sous Outlook).
+'=============================================================================
+Private Sub Dispatch(ByVal actionKey As String, ByVal argText As String)
+    On Error Resume Next
+
+    ' v1.15 : un traitement lourd a la fois. Appele depuis le DoEvents (ou
+    ' un appel COM qui pompe les messages) d'un autre traitement lourd : on
+    ' repasse dans HEAVY_RETRY_SEC secondes au lieu de s'executer dedans.
+    Dim isHeavy As Boolean
+    isHeavy = (InStr(1, HEAVY_KEYS, "|" & actionKey & "|", vbBinaryCompare) > 0)
+    If isHeavy Then
+        If mHeavyDepth > 0 Then
+            ArmUnique actionKey, HEAVY_RETRY_SEC, argText
+            NotePostponed actionKey
+            Exit Sub
+        End If
+        mHeavyDepth = mHeavyDepth + 1
+        mHeavyName = actionKey
+        EndPostponedSeries actionKey
+    End If
+    Dim t0 As Double
+    t0 = Timer
+
+    ' v1.20 : boite noire. La tache qui commence est notee dans le registre ;
+    ' la marque est retiree quand elle rend la main (cf. declarations).
+    Dim watched As Boolean
+    Dim outerMark As String
+    watched = (InStr(1, UNWATCHED_KEYS, "|" & actionKey & "|", vbBinaryCompare) = 0)
+    If watched Then
+        outerMark = mRunMark
+        RunMarkSet actionKey & "|" & Format$(Now, "yyyy-mm-dd hh:nn:ss")
+    End If
+
+    ' v1.5 : certaines cibles differees lisent encore des g_* en direct ;
+    ' apres un Ctrl+S VBE elles vaudraient 0/"". Config garantie chargee.
+    modConfig.EnsureLoaded
+    modDebugLog.DTrace MOD_NAME, "Echeance '" & actionKey & "'"
+
+    mTaskDepth = mTaskDepth + 1        ' v1.21 (InTask)
+    Select Case actionKey
+        ' v1.18 : Case "SentPrompt" retiree (F3-06 choix A : la fenetre de
+        ' classement des envoyes ne s'ouvre plus que sur commande,
+        ' ThisOutlookSession.FileSentPending).
+        Case "ReplySusp"
+            modReplySuspicion.ProposeDeferredFollowup
+        Case "TrackSent"
+            ' v1.21 : bouton Suivre de la proposition de suivi.
+            modReplySuspicion.TrackSuggested argText
+        Case "ToastWatch"
+            ' v1.21 : arrivee d'un toast, clic sur son bouton.
+            modNotify.ToastWatchStep
+        Case "ToastTest"
+            ' v1.21 : essai guide (modNotify.ToastFocusTest).
+            modNotify.ToastTestStep argText
+        Case "MeetingAdjust"
+            modNewMeetingDefault.DelayedAdjust argText
+        Case "AutoArchive"
+            modFolderScan.AutoArchiveMove_OnTime
+        Case "CatchUpColor"
+            modMeetingColor.CatchUpUncolored_OnTime
+        Case "RemindOverdue"
+            modMailResponseTracker.RemindOverdue
+        Case "FollowupSent"
+            modMailResponseTracker.RegisterFollowupSent argText
+        Case "UrgentFlush"
+            modMailResponseTracker.FlushUrgentTracking
+        Case "DashRefresh"
+            ' v1.16 : bouton Actualiser du classeur Suivi des mails.
+            modMailResponseTracker.RefreshDashboard
+        Case "MaxWindow"
+            modMaximizeWindow.MaximizePass argText
+        Case "SentCatchUp"
+            modReplyInPlace.CatchUpRecentSent
+        Case "SentFile"
+            ' v1.20 : classement d'un mail envoye, sorti de l'evenement
+            ' d'arrivee dans les Elements envoyes (argText = EntryID).
+            ThisOutlookSession.FileSentItemDeferred argText
+        ' v1.18 : Case "CleanFlags" retiree (F1-06, choix B : la purge
+        ' mensuelle des drapeaux est supprimee, avec son armement).
+        Case "ActivateRole"
+            ThisOutlookSession.ActivateRoleDeferred argText
+        Case "TeamsPreClean"
+            modMeetingToAppointment.DelayedTeamsPreClean argText
+        Case "ReplyGreeting"
+            modReplyGreeting.InsertGreetingDeferred argText
+        Case "TagPreload"
+            modProjectTag.InitProjectTag
+        Case "MonthlyBackup"
+            modBackupAuto.RunMonthlyBackupIfNeeded
+        Case "CampaignSent"
+            ' v1.10 / v12 : ecriture Excel apres un envoi de campagne
+            ' (identifiants, statut manuel, compteur de relances).
+            modMailCampaign.CampaignSentFlush
+        Case "HideBcc"
+            modHideBcc.HideBccPass argText
+        Case "InboxFlush"
+            modInboxAlert.InboxAlertFlush
+        Case "BirthdayView"
+            ThisOutlookSession.SetupBirthdayViewDeferred argText
+        Case "CalReplay"
+            ' v1.18 (F6-05) : rejoue les evenements calendrier ignores pendant la
+            ' question d'etiquetage (file d'EntryID de ThisOutlookSession).
+            ThisOutlookSession.CalendarReplayDeferred
+        Case "SnoozeCatchUp"
+            ' v1.18 (F3-16) : retour des mails reportes dont le rappel a ete rate.
+            modSnooze.SnoozeCatchUp
+        Case "StartupConfirm"
+            ' v1.18 (F10-14) : session vivante apres les taches de demarrage ->
+            ' compteur du demarrage prudent remis a zero.
+            ThisOutlookSession.ConfirmStartupDeferred
+        Case "Reindex"
+            ' v1.15 (pack v4) : reindexation QuickMove PAR PAQUETS. Chaque
+            ' echeance traite ~120 ms de dossiers puis se re-arme : Outlook
+            ' reste utilisable pendant tout le parcours.
+            modQuickMove.ReindexStep
+        Case "QMWatch"
+            ' v1.15 (pack v4) : surveillance des creations / renommages /
+            ' suppressions de dossiers QuickMove, liee par paquets.
+            If argText = "step" Then
+                modQuickMove.FolderWatchStep
+            Else
+                modQuickMove.FolderWatchStart
+            End If
+        Case "CampaignNext"
+            ' Pack v3 (C7) : envoi de campagne asynchrone, une ligne par
+            ' echeance (Outlook reste utilisable pendant la cadence).
+            modMailCampaign.CampaignSendNext
+        Case "CampaignCmd"
+            ' v1.17 : commandes du classeur Campagnes.xlsm (lourde).
+            modMailCampaign.CampaignRunPending
+        Case "ContactScan"
+            ' v1.19 : bouton Nouvelle analyse du classeur Nouveaux contacts
+            ' (lourde ; memes boites, depuis la derniere analyse).
+            modContactHarvest.ContactHarvestRefresh
+        Case "QuickStart"
+            ' 2026-09-15 : guide de demarrage rapide (premier lancement sans
+            ' config.ini). Les conditions sont re-testees dans la cible.
+            modQuickStart.QuickStartAuto
+        Case Else
+            modDebugLog.DError MOD_NAME, "Action inconnue '" & actionKey & "'"
+    End Select
+    mTaskDepth = mTaskDepth - 1
+    If mTaskDepth < 0 Then mTaskDepth = 0
+
+    If Err.Number <> 0 Then
+        modDebugLog.DError MOD_NAME, "Dispatch '" & actionKey & "' err " & _
+            Err.Number & " - " & Err.Description
+        Err.Clear
+    End If
+
+    If isHeavy Then
+        mHeavyDepth = mHeavyDepth - 1
+        If mHeavyDepth < 0 Then mHeavyDepth = 0
+        If mHeavyDepth = 0 Then mHeavyName = ""
+    End If
+
+    ' v1.20 : la tache a rendu la main -> marque retiree (celle de la tache
+    ' englobante est remise) ; une tache qui va au bout efface ses arrets.
+    If watched Then
+        RunMarkSet outerMark
+        StrikeClearIf actionKey
+    End If
+
+    ' v1.15 : duree au journal (>= 1 s) - le coupable d'un gel se lit dans
+    ' debug.log sans instrumentation supplementaire.
+    Dim dt As Double
+    dt = Timer - t0
+    If dt < 0 Then dt = dt + 86400#
+    If dt >= 1 Then
+        modDebugLog.DInfo MOD_NAME, "Tache '" & actionKey & "' : " & _
+            Format$(dt, "0.0") & " s"
+    End If
+End Sub
+
+'=============================================================================
+' BeginHeavy / EndHeavy (v1.15) - encadrent un traitement lourd lance HORS
+' differe (ex. scan de reparation du suivi des mails depuis le tableau de
+' bord) : pendant ce temps, les differes lourds qui echoient sont reportes
+' au lieu de s'executer a l'interieur. Toujours appeler EndHeavy apres.
+'=============================================================================
+Public Sub BeginHeavy()
+    If mHeavyDepth = 0 Then mHeavyName = "(hors differe)"
+    mHeavyDepth = mHeavyDepth + 1
+End Sub
+
+Public Sub EndHeavy()
+    mHeavyDepth = mHeavyDepth - 1
+    If mHeavyDepth < 0 Then mHeavyDepth = 0
+    If mHeavyDepth = 0 Then mHeavyName = ""
+End Sub
+
+'=============================================================================
+' NotePostponed / EndPostponedSeries (v1.18 - audit 11/2026, F10-13)
+' Un traitement lourd reporte l'est toutes les HEAVY_RETRY_SEC secondes
+' tant qu'un autre tourne : une ligne INFO au PREMIER report de la serie
+' (avec le traitement en cours), les suivants en TRACE ; une ligne DEBUG
+' quand il part enfin, avec le nombre de reports.
+'=============================================================================
+Private Sub NotePostponed(ByVal actionKey As String)
+    On Error Resume Next
+    If mPostponed Is Nothing Then Set mPostponed = CreateObject("Scripting.Dictionary")
+    If mPostponed.Exists(actionKey) Then
+        mPostponed(actionKey) = mPostponed(actionKey) + 1
+        modDebugLog.DTrace MOD_NAME, "'" & actionKey & "' reporte de " & HEAVY_RETRY_SEC & _
+            " s (report " & mPostponed(actionKey) & ")"
+    Else
+        mPostponed(actionKey) = 1
+        modDebugLog.DInfo MOD_NAME, "'" & actionKey & "' reporte (traitement lourd en cours : " & _
+            IIf(Len(mHeavyName) > 0, mHeavyName, "?") & ") ; nouvel essai toutes les " & _
+            HEAVY_RETRY_SEC & " s"
+    End If
+End Sub
+
+Private Sub EndPostponedSeries(ByVal actionKey As String)
+    On Error Resume Next
+    If mPostponed Is Nothing Then Exit Sub
+    If Not mPostponed.Exists(actionKey) Then Exit Sub
+    modDebugLog.DDebug MOD_NAME, "'" & actionKey & "' lance apres " & mPostponed(actionKey) & " report(s)"
+    mPostponed.Remove actionKey
+End Sub
+
+'=============================================================================
+' BOITE NOIRE (v1.20) - cf. declarations en tete de module.
+'=============================================================================
+
+' RunMarkSet - ecrit la marque de la tache en cours ; "" = aucune tache.
+Private Sub RunMarkSet(ByVal mark As String)
+    On Error Resume Next
+    mRunMark = mark
+    SaveSetting REG_APP, REG_SESSION, REG_RUNNING, mark
+    Err.Clear
+End Sub
+
+'=============================================================================
+' TakeRunningMark (v1.20) - a appeler UNE FOIS au demarrage, avant d'armer
+' quoi que ce soit. Renvoie la cle de la tache qui etait en cours quand la
+' session precedente s'est arretee ("" si aucune) et son heure de debut
+' (startedAt), puis efface la marque. C'est a l'appelant de savoir si la
+' session precedente s'est terminee proprement (une fermeture propre efface
+' deja la marque : ClearRunningMark).
+'=============================================================================
+Public Function TakeRunningMark(ByRef startedAt As String) As String
+    On Error Resume Next
+    TakeRunningMark = ""
+    startedAt = ""
+    Dim mark As String
+    Dim p As Long
+    mark = ""
+    mark = GetSetting(REG_APP, REG_SESSION, REG_RUNNING, "")
+    If Len(mark) > 0 Then
+        SaveSetting REG_APP, REG_SESSION, REG_RUNNING, ""
+        p = InStr(mark, "|")
+        If p > 1 Then
+            TakeRunningMark = Left$(mark, p - 1)
+            startedAt = Mid$(mark, p + 1)
+        End If
+    End If
+    mRunMark = ""
+    Err.Clear
+End Function
+
+' ClearRunningMark (v1.20) - fermeture PROPRE d'Outlook (Application_Quit) :
+' aucune tache n'est a signaler au demarrage suivant.
+Public Sub ClearRunningMark()
+    RunMarkSet ""
+End Sub
+
+'=============================================================================
+' AddStrike / HeldTask / ClearTaskStrikes (v1.20) - arrets d'Outlook pendant
+' une meme tache (registre Toolkit\Session\TaskStrikes = "Cle|n").
+'   AddStrike        : un arret de plus pendant actionKey ; renvoie le total
+'                      depuis la derniere fois ou cette tache est allee au
+'                      bout (une autre cle repart de 1).
+'   HeldTask         : cle de la tache arretee STRIKES_HOLD fois ou plus
+'                      ("" sinon) ; strikes = nombre d'arrets.
+'   ClearTaskStrikes : remise a zero (commande de l'utilisateur).
+' Une tache qui va au bout efface ses arrets (Dispatch -> StrikeClearIf).
+'=============================================================================
+Public Function AddStrike(ByVal actionKey As String) As Long
+    On Error Resume Next
+    AddStrike = 0
+    If Len(actionKey) = 0 Then Exit Function
+    StrikeLoad
+    If StrComp(actionKey, mStrikeKey, vbTextCompare) = 0 Then
+        mStrikeCount = mStrikeCount + 1
+    Else
+        mStrikeKey = actionKey
+        mStrikeCount = 1
+    End If
+    SaveSetting REG_APP, REG_SESSION, REG_STRIKES, mStrikeKey & "|" & CStr(mStrikeCount)
+    AddStrike = mStrikeCount
+    Err.Clear
+End Function
+
+Public Function HeldTask(ByRef strikes As Long) As String
+    On Error Resume Next
+    HeldTask = ""
+    strikes = 0
+    StrikeLoad
+    If mStrikeCount >= STRIKES_HOLD And Len(mStrikeKey) > 0 Then
+        HeldTask = mStrikeKey
+        strikes = mStrikeCount
+    End If
+    Err.Clear
+End Function
+
+Public Sub ClearTaskStrikes()
+    On Error Resume Next
+    mStrikeLoaded = True
+    mStrikeKey = ""
+    mStrikeCount = 0
+    SaveSetting REG_APP, REG_SESSION, REG_STRIKES, ""
+    Err.Clear
+End Sub
+
+' Lit TaskStrikes une fois par session (mStrikeKey / mStrikeCount).
+Private Sub StrikeLoad()
+    On Error Resume Next
+    If mStrikeLoaded Then Exit Sub
+    mStrikeLoaded = True
+    mStrikeKey = ""
+    mStrikeCount = 0
+    Dim raw As String
+    Dim p As Long
+    raw = ""
+    raw = GetSetting(REG_APP, REG_SESSION, REG_STRIKES, "")
+    p = InStr(raw, "|")
+    If p > 1 Then
+        mStrikeKey = Left$(raw, p - 1)
+        mStrikeCount = CLng(Val(Mid$(raw, p + 1)))
+        If mStrikeCount < 0 Then mStrikeCount = 0
+    End If
+    Err.Clear
+End Sub
+
+' Une tache qui va au bout efface les arrets notes pour elle.
+Private Sub StrikeClearIf(ByVal actionKey As String)
+    On Error Resume Next
+    StrikeLoad
+    If mStrikeCount > 0 Then
+        If StrComp(actionKey, mStrikeKey, vbTextCompare) = 0 Then ClearTaskStrikes
+    End If
+    Err.Clear
+End Sub
