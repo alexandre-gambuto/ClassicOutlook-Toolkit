@@ -1,0 +1,183 @@
+Option Explicit
+
+'=============================================================================
+' modTimeTracking  (v1.0 - 2026-12-23)
+' Purpose (EN): the two ribbon commands on the time tracking workbook
+'   (Statistics tab, "Time tracking" group):
+'     OpenMonthlyTime  - opens the workbook on its monthly sheet;
+'     SyncProjectNames - opens it and starts its ComparerNomsDV macro, which
+'                        lists the name differences between that sheet and the
+'                        project folders of the mailbox.
+'
+' Deux boutons de l'onglet Statistiques, groupe "Suivi de temps".
+'
+' Points d'entree publics (API du ruban, noms a garder) :
+'   OpenMonthlyTime, SyncProjectNames
+'
+' La comparaison des noms et leur mise a jour sont DANS LE CLASSEUR
+' (modSuiviTemps v2.34 : ComparerNomsDV, AppliquerNomsDV) : Outlook ne fait
+' que l'ouvrir et lancer la macro. Celle-ci relit les dossiers d'Outlook ;
+' elle est donc lancee en differe par Excel (OnTime), quand ce bouton a rendu
+' la main. Lancee par Run, elle interrogerait un Outlook encore occupe.
+'
+' Le classeur reste ouvert, a l'ecran et modifiable : rien n'est enregistre
+' ni ferme d'ici.
+'
+' Dependances : modConfig (chemin, feuille, T), modExcelBridge (ouverture),
+'   modUi (messages), modDebugLog.
+'=============================================================================
+
+Private Const MOD_NAME As String = "TimeTrack"
+Private Const MOD_VERSION As String = "v1.0 - 2026-12-23"
+
+' Macros du classeur (noms francais : contrat avec modSuiviTemps)
+Private Const WB_MACRO_VERSION As String = "ModVersion"
+Private Const WB_MACRO_COMPARE As String = "ComparerNomsDV"
+
+' Constantes Excel (liaison tardive)
+Private Const XL_MINIMIZED As Long = -4140
+Private Const XL_NORMAL As Long = -4143
+
+'=============================================================================
+' ModVersion - version REELLEMENT chargee dans le VBE.
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+Private Function UiTitle() As String
+    UiTitle = T("Suivi de temps", "Time tracking")
+End Function
+
+'=============================================================================
+' OpenMonthlyTime - bouton "Temps par mois".
+'=============================================================================
+Public Sub OpenMonthlyTime()
+    On Error GoTo ErrH
+    Dim xlApp As Object, wb As Object, ws As Object, shown As String
+    If Not OpenForUser(xlApp, wb) Then Exit Sub
+
+    On Error Resume Next
+    Set ws = wb.Worksheets(modConfig.TimeTrackingSheet())
+    On Error GoTo ErrH
+    If ws Is Nothing Then
+        BringExcelToFront xlApp
+        modUi.Inform T("Feuille introuvable dans le classeur : ", "Sheet not found in the workbook: ") & _
+                     modConfig.TimeTrackingSheet(), UiTitle(), vbExclamation
+        Exit Sub
+    End If
+
+    ' Resultat verifie sur la feuille affichee : Excel en cours de saisie
+    ' refuse le changement de feuille.
+    On Error Resume Next
+    ws.Activate
+    shown = CStr(wb.ActiveSheet.Name)
+    On Error GoTo ErrH
+    BringExcelToFront xlApp
+    If StrComp(shown, ws.Name, vbTextCompare) <> 0 Then
+        modDebugLog.DInfo MOD_NAME, "OpenMonthlyTime : Excel occupe, feuille affichee '" & shown & "'"
+        modUi.Inform BusyText(), UiTitle(), vbExclamation
+        Exit Sub
+    End If
+    modDebugLog.DInfo MOD_NAME, "Classeur ouvert sur '" & ws.Name & "'"
+    Exit Sub
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "OpenMonthlyTime " & Err.Number & " - " & Err.Description
+    modUi.Fail T("Erreur : ", "Error: ") & Err.Number & " - " & Err.Description, UiTitle()
+End Sub
+
+'=============================================================================
+' SyncProjectNames - bouton "Synchroniser les noms DV".
+' Ouvre le classeur et y lance la comparaison des noms ; la feuille "Noms DV"
+' s'affiche dans Excel, rien n'est modifie avant "Appliquer les choix".
+'=============================================================================
+Public Sub SyncProjectNames()
+    On Error GoTo ErrH
+    Dim xlApp As Object, wb As Object, prefix As String, ver As String, e As Long
+    If Not OpenForUser(xlApp, wb) Then Exit Sub
+    prefix = "'" & Replace(wb.Name, "'", "''") & "'!"
+
+    ' La macro du classeur repond-elle ? (ModVersion existe depuis la v2.34)
+    On Error Resume Next
+    ver = CStr(xlApp.Run(prefix & WB_MACRO_VERSION))
+    e = Err.Number
+    On Error GoTo ErrH
+    If Len(ver) = 0 Then
+        modDebugLog.DError MOD_NAME, "SyncProjectNames : macro du classeur sans reponse, err " & e
+        BringExcelToFront xlApp
+        If e = 0 Or e = 1004 Then
+            modUi.Inform T("La macro du classeur ne r~epond pas. Deux causes possibles :", _
+                           "The workbook macro does not respond. Two possible causes:") & vbCrLf & vbCrLf & _
+                         T("- modSuiviTemps n'est pas encore en version 2.34 dans le classeur ;", _
+                           "- modSuiviTemps is not yet version 2.34 in the workbook;") & vbCrLf & _
+                         T("- les macros du classeur sont d~esactiv~ees (bandeau jaune d'Excel).", _
+                           "- the workbook macros are disabled (yellow bar in Excel)."), _
+                         UiTitle(), vbExclamation
+        Else
+            modUi.Inform BusyText(), UiTitle(), vbExclamation
+        End If
+        Exit Sub
+    End If
+
+    xlApp.OnTime Now + TimeSerial(0, 0, 1), prefix & WB_MACRO_COMPARE
+    BringExcelToFront xlApp
+    modDebugLog.DInfo MOD_NAME, "Comparaison des noms demandee (modSuiviTemps " & ver & ")"
+    Exit Sub
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "SyncProjectNames " & Err.Number & " - " & Err.Description
+    modUi.Fail T("Erreur : ", "Error: ") & Err.Number & " - " & Err.Description, UiTitle()
+End Sub
+
+'=============================================================================
+' OpenForUser - classeur ouvert, visible et laisse a l'utilisateur.
+' False (message deja affiche) si le fichier manque ou si Excel refuse.
+'=============================================================================
+Private Function OpenForUser(ByRef xlApp As Object, ByRef wb As Object) As Boolean
+    Dim wbPath As String, wasOpen As Boolean, createdByUs As Boolean, ro As Boolean
+    OpenForUser = False
+    wbPath = modConfig.TimeTrackingPath()
+    If Len(Dir$(wbPath)) = 0 Then
+        modDebugLog.DError MOD_NAME, "Classeur introuvable : " & wbPath
+        modUi.Inform T("Classeur introuvable :", "Workbook not found:") & vbCrLf & wbPath, UiTitle(), vbExclamation
+        Exit Function
+    End If
+    If Not modExcelBridge.OpenWorkbook(wbPath, False, xlApp, wb, wasOpen, createdByUs) Then
+        modUi.Fail T("Ouverture du classeur impossible (voir debug.log).", _
+                     "Cannot open the workbook (see debug.log)."), UiTitle()
+        Exit Function
+    End If
+
+    ' Lecture seule = deja ouvert dans un autre Excel, occupe au point de ne
+    ' pas repondre (saisie en cours) : pas de seconde copie a l'ecran.
+    On Error Resume Next
+    ro = CBool(wb.ReadOnly)
+    On Error GoTo 0
+    If ro And Not wasOpen Then
+        modDebugLog.DInfo MOD_NAME, "Classeur deja ouvert dans un autre Excel : copie en lecture seule refermee"
+        modExcelBridge.CloseWorkbook xlApp, wb, wasOpen, createdByUs, False
+        modUi.Inform BusyText(), UiTitle(), vbExclamation
+        Exit Function
+    End If
+
+    On Error Resume Next
+    xlApp.Visible = True
+    xlApp.UserControl = True        ' Excel reste ouvert quand Outlook le lache
+    xlApp.DisplayAlerts = True      ' question d'enregistrement a la fermeture
+    wb.Windows(1).Visible = True
+    If wb.Windows(1).WindowState = XL_MINIMIZED Then wb.Windows(1).WindowState = XL_NORMAL
+    wb.Activate
+    On Error GoTo 0
+    OpenForUser = True
+End Function
+
+Private Sub BringExcelToFront(ByVal xlApp As Object)
+    On Error Resume Next
+    AppActivate xlApp.Caption
+End Sub
+
+Private Function BusyText() As String
+    BusyText = T("Excel est occup~e : une cellule est en cours de saisie ou une bo~ite est ouverte. Termine, puis recommence.", _
+                 "Excel is busy: a cell is being edited or a dialog box is open. Finish, then try again.")
+End Function

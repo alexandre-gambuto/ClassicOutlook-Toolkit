@@ -1,0 +1,743 @@
+Option Explicit
+
+' =====================================================================
+' modSendToLLM v3.1
+' v3.1 (2026-11-16) : audit 11/2026 - F5-19 (choix A), F5-20 (choix B) :
+'   module degele (consigne C15 levee, audit 11/2026).
+'   (1) Plus aucune invite de commandes lancee depuis Outlook (motif
+'       surveille par l'antivirus) : presse-papiers ecrit directement par
+'       l'API Windows (CF_UNICODETEXT, plus de fichier temporaire ni de
+'       "cmd /c clip"), navigateur ouvert par Shell.Application.ShellExecute
+'       (plus de "cmd /c start"). Si le presse-papiers ne peut pas etre
+'       rempli, l'envoi s'arrete avec un message (avant : Vrai renvoye
+'       quand meme, et Ctrl+V collait l'ancien contenu).
+'   (2) Le texte envoye s'arrete au premier des deux : signature
+'       (_MailAutoSig) ou debut de l'historique cite d'une reponse / d'un
+'       transfert (modMailConfidentiality.OwnZoneEnd). Si rien ne reste
+'       avant l'historique : rien n'est envoye (plus de repli sur le corps
+'       entier, historique compris).
+'   (3) Mail marque confidentiel (Sensibilite autre que Normale, ou bandeau
+'       "C2 - CONFIDENTIEL") : confirmation demandee (defaut Non) ; si Oui,
+'       le texte est colle SANS Entree, pour relecture avant envoi.
+'   (4) Attentes par modCommon.SleepMs (vraie attente) ; MOD_VERSION /
+'       ModVersion ajoutes (Case "SendLLM" de modMaintenance).
+' v3 (2026-07-05) : lecture config via getter modConfig.SignatureTextMarker()
+' (EnsureLoaded-safe) au lieu de la globale g_ en direct.
+' Purpose (EN): copies the body (signature stripped) of the Outlook mail being
+'   composed to the clipboard, opens the target LLM (Claude / Mistral / ChatGPT)
+'   in the default browser, then auto-pastes (Ctrl+V [+ Enter] via SendKeys). A
+'   configurable prompt prefix is prepended. Three public entry points to bind
+'   to ribbon buttons. No API: the clipboard is the only injection path.
+'
+' Copie le texte du message Outlook en cours de redaction (corps sans
+' la signature) dans le presse-papiers, ouvre le LLM cible dans le
+' navigateur par defaut, puis colle + valide automatiquement
+' (Ctrl+V + Entree via SendKeys).
+'
+' v2 (2026-06-10) : fix B11 - suppression d'un appel sans effet
+' "HtmlTrim s" (resultat ignore, argument ByVal) juste avant le vrai
+' "CleanText = HtmlTrim(s)" dans CleanText.
+'
+' 3 points d'entree publics (a binder sur 3 boutons ruban) :
+'   - SendToClaude
+'   - SendToMistral
+'   - SendToChatGPT
+'
+' EXTRACTION DU TEXTE
+'   On lit HTMLBody, on tronque au bookmark de signature Outlook
+'   (_MailAutoSig) ou au debut de l'historique cite s'il vient avant
+'   (v3.1), puis on convertit le HTML tronque en texte brut.
+'   Fallbacks en cascade :
+'     1. HTMLBody coupe a _MailAutoSig / a l'historique (cas nominal)
+'     2. Body brut coupe au marqueur de signature config (manuelle)
+'     3. Body brut entier                         (aucun marqueur)
+'   Les niveaux 2 et 3 ne servent qu'a un mail sans HTML, ou sans
+'   historique cite (v3.1).
+'
+' AUTOMATISATION (full auto, choix assume)
+'   Apres ouverture du navigateur, on attend DELAI_CHARGEMENT ms que
+'   la page charge et prenne le focus, puis SendKeys "^v" + "~".
+'
+'   LIMITES CONNUES (pas de bullshit) :
+'   - SendKeys est AVEUGLE : il frappe la fenetre qui a le focus a cet
+'     instant. Si une notif (Teams, popup) vole le focus pendant le
+'     delai, le collage part ailleurs. Risque assume.
+'   - Le focus dans le champ de saisie du chat n'est pas garanti au
+'     chargement. Sur les 3 sites le champ a generalement le focus,
+'     mais si ca rate : augmenter DELAI_CHARGEMENT (config.ini) ou
+'     cliquer manuellement avant que SendKeys frappe.
+'   - Un EDR peut voir SendKeys inter-process comme de l'injection
+'     clavier et bloquer/loguer. A surveiller.
+'   - Pas d'injection par URL : ni Claude ni Mistral ni ChatGPT n'ont
+'     de parametre ?q= fiable pour pre-remplir le chat. Le presse-
+'     papiers est la seule voie sans API.
+'
+' CONFIG (config.ini, optionnel - valeurs par defaut si absent)
+'   LLM_DelayClaudeMs   = 4000    ' attente avant Ctrl+V sur Claude
+'   LLM_DelayMistralMs  = 12000   ' attente avant Ctrl+V sur Mistral
+'   LLM_DelayChatGPTMs  = 4000    ' attente avant Ctrl+V sur ChatGPT
+'   LLM_PromptPrefix   =         ' surcharge le prompt de contexte
+'                                 ' (si vide -> prompt de correction par defaut)
+'   LLM_UrlClaude       = https://claude.ai/new
+'   LLM_UrlMistral      = https://chat.mistral.ai/chat
+'   LLM_UrlChatGPT      = https://chatgpt.com/
+'   LLM_AutoEnter      = 1       ' 1 = Ctrl+V + Entree ; 0 = Ctrl+V seul
+'
+' Nom de module : modSendToLLM
+' Chaines ASCII uniquement dans les MsgBox.
+' Late binding partout. ASCII strict dans les identifiants.
+' =====================================================================
+
+Private Const MOD_NAME As String = "SendLLM"
+Private Const MOD_VERSION As String = "v3.1 - 2026-11-16"
+
+' v3.1 (F5-19) : presse-papiers par l'API Windows (plus de cmd.exe ni de
+' fichier temporaire). Texte Unicode (CF_UNICODETEXT) : accents conserves.
+Private Declare PtrSafe Function OpenClipboard Lib "user32" (ByVal hWnd As LongPtr) As Long
+Private Declare PtrSafe Function EmptyClipboard Lib "user32" () As Long
+Private Declare PtrSafe Function CloseClipboard Lib "user32" () As Long
+Private Declare PtrSafe Function SetClipboardData Lib "user32" (ByVal wFormat As Long, ByVal hMem As LongPtr) As LongPtr
+Private Declare PtrSafe Function GlobalAlloc Lib "kernel32" (ByVal wFlags As Long, ByVal dwBytes As LongPtr) As LongPtr
+Private Declare PtrSafe Function GlobalLock Lib "kernel32" (ByVal hMem As LongPtr) As LongPtr
+Private Declare PtrSafe Function GlobalUnlock Lib "kernel32" (ByVal hMem As LongPtr) As Long
+Private Declare PtrSafe Function GlobalFree Lib "kernel32" (ByVal hMem As LongPtr) As LongPtr
+Private Declare PtrSafe Sub CopyMemory Lib "kernel32" Alias "RtlMoveMemory" _
+    (ByVal Destination As LongPtr, ByVal Source As LongPtr, ByVal Length As LongPtr)
+Private Const GMEM_MOVEABLE_ZEROINIT As Long = &H42     ' GMEM_MOVEABLE Or GMEM_ZEROINIT
+Private Const CF_UNICODETEXT As Long = 13
+
+' v3.1 (F5-20) : marqueur du bandeau pose par le bouton Confidentiel
+' (modMailConfidentiality). Chaine FONCTIONNELLE : jamais traduite.
+Private Const CONFID_BANNER_MARK As String = "C2 - CONFIDENTIEL"
+
+' Valeurs par defaut (surchargeables via config.ini)
+' Delais par defaut propres a chaque LLM (Mistral charge plus lentement).
+Private Const DEF_DELAY_CLAUDE  As Long = 4000
+Private Const DEF_DELAY_MISTRAL As Long = 12000
+Private Const DEF_DELAY_CHATGPT As Long = 4000
+Private Const DEF_URL_CLAUDE  As String = "https://claude.ai/new"
+Private Const DEF_URL_MISTRAL As String = "https://chat.mistral.ai/chat"
+Private Const DEF_URL_CHATGPT As String = "https://chatgpt.com/"
+
+' Marqueur de signature manuelle (fallback niveau 2) : externalise dans
+' config.ini (cle SignatureTextMarker, vide par defaut -> fallback ignore).
+
+
+' ---------------------------------------------------------------------
+' ModVersion - version REELLEMENT chargee dans le VBE (v3.1).
+' ---------------------------------------------------------------------
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+
+' ---------------------------------------------------------------------
+' POINTS D'ENTREE PUBLICS (boutons ruban)
+' ---------------------------------------------------------------------
+
+Public Sub SendToClaude()
+    SendTo "Claude", _
+        ReadUrl("LLM_UrlClaude", DEF_URL_CLAUDE), _
+        modConfig.CfgL("LLM_DelayClaudeMs", DEF_DELAY_CLAUDE)
+End Sub
+
+Public Sub SendToMistral()
+    SendTo "Mistral", _
+        ReadUrl("LLM_UrlMistral", DEF_URL_MISTRAL), _
+        modConfig.CfgL("LLM_DelayMistralMs", DEF_DELAY_MISTRAL)
+End Sub
+
+Public Sub SendToChatGPT()
+    SendTo "ChatGPT", _
+        ReadUrl("LLM_UrlChatGPT", DEF_URL_CHATGPT), _
+        modConfig.CfgL("LLM_DelayChatGPTMs", DEF_DELAY_CHATGPT)
+End Sub
+
+
+' ---------------------------------------------------------------------
+' COEUR
+' ---------------------------------------------------------------------
+
+Private Sub SendTo(ByVal llmName As String, ByVal url As String, _
+                        ByVal defaultDelay As Long)
+    Dim text As String
+    Dim prefix As String
+    Dim payload As String
+    Dim mail As Object
+    Dim confidential As Boolean
+
+    On Error GoTo ErrH
+
+    modDebugLog.DTrace MOD_NAME, "SendTo debut LLM=" & llmName
+
+    ' 1. Recuperer le texte du mail en cours (sans signature ni historique)
+    Set mail = ComposedMail()
+    If Not mail Is Nothing Then text = ExtractBodyWithoutSignature(mail)
+    If Len(Trim$(text)) = 0 Then
+        MsgBox T("Aucun texte a envoyer." & vbCrLf & _
+               "Place-toi dans un message en cours de redaction.", _
+               "No text to send." & vbCrLf & _
+               "Put yourself in a mail being composed."), _
+               vbExclamation, T("Envoi vers ", "Send to ") & llmName
+        modDebugLog.DInfo MOD_NAME, "Abandon : corps vide (" & llmName & ")"
+        Exit Sub
+    End If
+
+    ' 1 bis. v3.1 (F5-20, choix B) : mail marque confidentiel -> question
+    ' (defaut Non). Oui = collage SANS Entree, pour relire avant d'envoyer.
+    confidential = IsMarkedConfidential(mail)
+    If confidential Then
+        If modUi.Ask(T("Ce mail est marqu~e confidentiel : l'envoyer quand m~xme vers ", _
+                       "This mail is marked confidential: send it to ") & llmName & _
+                     T(" ?", " anyway?") & vbCrLf & vbCrLf & _
+                     T("Si oui, le texte sera coll~e sans ~xtre valid~e : relisez-le avant d'appuyer sur Entr~ee.", _
+                       "If yes, the text is pasted but not submitted: review it before pressing Enter."), _
+                     T("Envoi vers ", "Send to ") & llmName, _
+                     vbYesNo + vbExclamation + vbDefaultButton2) <> vbYes Then
+            modDebugLog.DInfo MOD_NAME, "Abandon : mail confidentiel, envoi refuse (" & llmName & ")"
+            Exit Sub
+        End If
+        modDebugLog.DInfo MOD_NAME, "Mail confidentiel : envoi confirme, collage sans Entree (" & llmName & ")"
+    End If
+
+    ' 2. Prefixe de contexte (config.ini sinon valeur par defaut codee)
+    prefix = modConfig.Cfg("LLM_PromptPrefix", "")
+    If Len(Trim$(prefix)) = 0 Then prefix = DefaultPrefix()
+    If Len(prefix) > 0 Then
+        payload = prefix & vbCrLf & vbCrLf & text
+    Else
+        payload = text
+    End If
+
+    ' 3. Presse-papiers
+    If Not PutInClipboard(payload) Then
+        MsgBox T("~Echec de la copie dans le presse-papiers.", "Clipboard copy failed."), _
+               vbCritical, T("Envoi vers ", "Send to ") & llmName
+        modDebugLog.DError MOD_NAME, "Echec presse-papiers (" & llmName & ")"
+        Exit Sub
+    End If
+    modDebugLog.DDebug MOD_NAME, "Copie OK, " & Len(payload) & " chars"
+
+    ' 4. Ouvrir le navigateur
+    OpenUrl url
+    modDebugLog.DInfo MOD_NAME, "Navigateur ouvert sur " & llmName
+
+    ' 5. Attendre le chargement (delai propre au LLM, cf. Subs publiques)
+    WaitMs defaultDelay
+    modDebugLog.DDebug MOD_NAME, "Attente " & defaultDelay & "ms (" & llmName & ")"
+
+    ' 6. Coller (+ Entree si configure ; jamais pour un mail confidentiel)
+    Dim autoEnter As Boolean
+    autoEnter = modConfig.CfgB("LLM_AutoEnter", True)
+    If confidential Then autoEnter = False
+    PasteAndConfirm autoEnter
+
+    modDebugLog.DInfo MOD_NAME, "Payload envoye vers " & llmName & _
+        " (autoEntree=" & autoEnter & ")"
+    modDebugLog.DTrace MOD_NAME, "SendTo fin LLM=" & llmName
+    Exit Sub
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "SendTo error " & Err.Number & _
+        " - " & Err.Description & " (" & llmName & ")"
+    MsgBox T("Erreur lors de l'envoi vers ", "Error while sending to ") & llmName & T(" :", ":") & vbCrLf & _
+           Err.Number & " - " & Err.Description, _
+           vbCritical, T("Envoi vers ", "Send to ") & llmName
+End Sub
+
+
+' ---------------------------------------------------------------------
+' EXTRACTION DU CORPS SANS SIGNATURE
+' ---------------------------------------------------------------------
+
+' v3.1 : mail en cours de redaction (fenetre de message active), ou
+' Nothing. Meme source qu'avant (ActiveInspector) ; separee de l'extraction
+' pour que SendTo puisse aussi lire la sensibilite du mail (F5-20).
+Private Function ComposedMail() As Object
+    Dim insp As Object          ' Outlook.Inspector
+    Dim item As Object          ' MailItem
+
+    On Error GoTo ErrH
+    Set ComposedMail = Nothing
+
+    Set insp = Application.ActiveInspector
+    If insp Is Nothing Then
+        modDebugLog.DDebug MOD_NAME, "Pas d'ActiveInspector"
+        Exit Function
+    End If
+
+    Set item = insp.CurrentItem
+    If item Is Nothing Then Exit Function
+
+    ' On ne traite que les mails (Class 43 = olMail)
+    If item.Class <> 43 Then
+        modDebugLog.DDebug MOD_NAME, "Item non-mail (Class=" & item.Class & ")"
+        Exit Function
+    End If
+
+    Set ComposedMail = item
+    Exit Function
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "ComposedMail error " & Err.Number & " - " & Err.Description
+    Set ComposedMail = Nothing
+End Function
+
+' v3.1 (F5-20) : mail marque confidentiel ? Sensibilite Outlook autre que
+' Normale (Confidentiel, Personnel, Prive : posee par le bouton
+' Confidentiel ou a la main), ou bandeau "C2 - CONFIDENTIEL" n'importe ou
+' dans le corps (y compris l'historique cite d'un fil confidentiel). En cas
+' de doute (lecture impossible) : True, la question sera posee.
+Private Function IsMarkedConfidential(ByVal item As Object) As Boolean
+    On Error GoTo ErrH
+    IsMarkedConfidential = False
+    If item Is Nothing Then Exit Function
+    If item.Sensitivity <> olNormal Then
+        IsMarkedConfidential = True
+        Exit Function
+    End If
+    IsMarkedConfidential = (InStr(1, CStr(item.HTMLBody), CONFID_BANNER_MARK, vbBinaryCompare) > 0)
+    Exit Function
+ErrH:
+    modDebugLog.DError MOD_NAME, "IsMarkedConfidential error " & Err.Number & " - " & Err.Description
+    IsMarkedConfidential = True
+End Function
+
+Private Function ExtractBodyWithoutSignature(ByVal item As Object) As String
+    Dim html As String
+    Dim rawBody As String
+    Dim res As String
+    Dim pos As Long
+    Dim quotePos As Long
+
+    On Error GoTo ErrH
+
+    ExtractBodyWithoutSignature = ""
+    If item Is Nothing Then Exit Function
+
+    ' --- Niveau 1 : HTMLBody coupe a _MailAutoSig ou a l'historique cite ---
+    html = item.HTMLBody
+    If Len(html) > 0 Then
+        pos = HtmlSignaturePos(html)
+        ' v3.1 (F5-20) : debut de l'historique cite d'une reponse ou d'un
+        ' transfert (meme frontiere que les bandeaux de confidentialite).
+        ' Sans signature de reponse, tout le fil partait vers l'assistant.
+        quotePos = modMailConfidentiality.OwnZoneEnd(html)
+        If quotePos > 1 Then
+            ' Remonter au "<" de la balise qui porte l'ancre.
+            If Mid$(html, quotePos, 1) <> "<" Then
+                If InStrRev(html, "<", quotePos) > 0 Then quotePos = InStrRev(html, "<", quotePos)
+            End If
+        End If
+        If quotePos > 0 And (pos = 0 Or quotePos < pos) Then
+            pos = quotePos
+            modDebugLog.DDebug MOD_NAME, "Coupe au debut de l'historique cite pos=" & pos
+        ElseIf pos > 0 Then
+            modDebugLog.DDebug MOD_NAME, "Coupe a _MailAutoSig pos=" & pos
+        Else
+            modDebugLog.DDebug MOD_NAME, "_MailAutoSig et historique absents, HTML entier"
+        End If
+        If pos > 0 Then html = Left$(html, pos - 1)
+        res = HtmlToText(html)
+        res = CleanText(res)
+        If Len(Trim$(res)) > 0 Then
+            ExtractBodyWithoutSignature = res
+            Exit Function
+        End If
+        ' v3.1 (F5-20) : rien de redige avant l'historique cite -> rien a
+        ' envoyer (les replis ci-dessous liraient le corps entier, fil cite
+        ' compris).
+        If quotePos > 0 Then
+            modDebugLog.DDebug MOD_NAME, "Aucun texte avant l'historique cite : rien a envoyer"
+            Exit Function
+        End If
+    End If
+
+    ' --- Niveau 2 : Body brut coupe au marqueur de signature (config) ---
+    rawBody = item.Body
+    Dim sigMarker As String
+    sigMarker = modConfig.SignatureTextMarker()
+    If Len(sigMarker) > 0 Then
+        pos = InStrRev(rawBody, sigMarker)
+    Else
+        pos = 0
+    End If
+    If pos > 0 Then
+        res = Left$(rawBody, pos - 1)
+        modDebugLog.DDebug MOD_NAME, "Fallback Body coupe a marqueur pos=" & pos
+    Else
+        ' --- Niveau 3 : Body entier ---
+        res = rawBody
+        modDebugLog.DDebug MOD_NAME, "Fallback Body entier"
+    End If
+
+    ExtractBodyWithoutSignature = CleanText(res)
+    Exit Function
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "ExtractBodyWithoutSignature error " & _
+        Err.Number & " - " & Err.Description
+    ExtractBodyWithoutSignature = ""
+End Function
+
+' Position (1-based) du debut du bloc signature dans le HTML.
+' Cherche le bookmark Outlook _MailAutoSig sous ses deux formes.
+' Renvoie 0 si absent.
+Private Function HtmlSignaturePos(ByVal html As String) As Long
+    Dim p1 As Long, p2 As Long
+    Dim lc As String
+
+    lc = LCase$(html)
+
+    ' Forme 1 : <a ... name="_mailautosig">
+    p1 = InStr(1, lc, "name=" & Chr(34) & "_mailautosig" & Chr(34))
+    If p1 = 0 Then p1 = InStr(1, lc, "name=_mailautosig")  ' sans guillemets
+
+    ' Forme 2 : mso-bookmark:_mailautosig
+    p2 = InStr(1, lc, "mso-bookmark:_mailautosig")
+
+    ' On veut la PREMIERE occurrence non nulle
+    If p1 > 0 And p2 > 0 Then
+        HtmlSignaturePos = IIf(p1 < p2, p1, p2)
+    ElseIf p1 > 0 Then
+        HtmlSignaturePos = p1
+    Else
+        HtmlSignaturePos = p2
+    End If
+
+    ' On remonte au '<' de la balise contenant le marqueur pour ne pas
+    ' laisser un bout de balise ouverte dans le HTML tronque.
+    If HtmlSignaturePos > 1 Then
+        Dim q As Long
+        q = InStrRev(html, "<", HtmlSignaturePos)
+        If q > 0 Then HtmlSignaturePos = q
+    End If
+End Function
+
+' Conversion HTML -> texte brut, sans dependance externe.
+' Strip des balises de structure, conversion des sauts de ligne,
+' decodage des entites courantes. Suffisant pour du corps de mail.
+Private Function HtmlToText(ByVal html As String) As String
+    Dim s As String
+    s = html
+
+    ' Retirer les blocs non visibles en entier (script/style/head/comments)
+    s = RemoveBlock(s, "<script", "</script>")
+    s = RemoveBlock(s, "<style", "</style>")
+    s = RemoveBlock(s, "<head", "</head>")
+    s = RemoveComments(s)
+
+    ' Sauts de ligne : <br>, </p>, </div>, </tr>, fin de <li>
+    s = ReplaceCaseInsensitive(s, "<br>", vbCrLf)
+    s = ReplaceCaseInsensitive(s, "<br/>", vbCrLf)
+    s = ReplaceCaseInsensitive(s, "<br />", vbCrLf)
+    s = ReplaceCaseInsensitive(s, "</p>", vbCrLf)
+    s = ReplaceCaseInsensitive(s, "</div>", vbCrLf)
+    s = ReplaceCaseInsensitive(s, "</tr>", vbCrLf)
+    s = ReplaceCaseInsensitive(s, "</li>", vbCrLf)
+
+    ' Supprimer toutes les balises restantes
+    s = StripTags(s)
+
+    ' Decoder les entites HTML courantes
+    s = DecodeEntities(s)
+
+    HtmlToText = s
+End Function
+
+' Supprime tout ce qui se trouve entre une balise ouvrante (debutTag)
+' et sa fermeture (finTag), inclus. Insensible a la casse.
+Private Function RemoveBlock(ByVal s As String, ByVal startTag As String, _
+                               ByVal endTag As String) As String
+    Dim lc As String, lcDebut As String, lcFin As String
+    Dim p As Long, q As Long
+
+    lcDebut = LCase$(startTag)
+    lcFin = LCase$(endTag)
+
+    Do
+        lc = LCase$(s)
+        p = InStr(1, lc, lcDebut)
+        If p = 0 Then Exit Do
+        q = InStr(p, lc, lcFin)
+        If q = 0 Then
+            ' Pas de fermeture : on coupe a partir de l'ouverture
+            s = Left$(s, p - 1)
+            Exit Do
+        End If
+        s = Left$(s, p - 1) & Mid$(s, q + Len(endTag))
+    Loop
+
+    RemoveBlock = s
+End Function
+
+' Supprime les commentaires HTML <!-- ... --> (dont les blocs
+' conditionnels MSO <!--[if ...]> ... <![endif]-->).
+Private Function RemoveComments(ByVal s As String) As String
+    Dim p As Long, q As Long
+    Do
+        p = InStr(1, s, "<!--")
+        If p = 0 Then Exit Do
+        q = InStr(p, s, "-->")
+        If q = 0 Then
+            s = Left$(s, p - 1)
+            Exit Do
+        End If
+        s = Left$(s, p - 1) & Mid$(s, q + 3)
+    Loop
+    RemoveComments = s
+End Function
+
+' Supprime toutes les balises <...> restantes.
+Private Function StripTags(ByVal s As String) As String
+    Dim res As String
+    Dim i As Long
+    Dim c As String
+    Dim dansBalise As Boolean
+
+    dansBalise = False
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If c = "<" Then
+            dansBalise = True
+        ElseIf c = ">" Then
+            dansBalise = False
+        ElseIf Not dansBalise Then
+            res = res & c
+        End If
+    Next i
+
+    StripTags = res
+End Function
+
+' Decode les entites HTML les plus courantes dans un corps de mail.
+Private Function DecodeEntities(ByVal s As String) As String
+    s = Replace(s, "&nbsp;", " ")
+    s = Replace(s, "&#160;", " ")
+    s = Replace(s, "&amp;", "&")
+    s = Replace(s, "&lt;", "<")
+    s = Replace(s, "&gt;", ">")
+    s = Replace(s, "&quot;", Chr(34))
+    s = Replace(s, "&#39;", "'")
+    s = Replace(s, "&apos;", "'")
+    s = Replace(s, "&eacute;", Chr(233))   ' e accent aigu
+    s = Replace(s, "&egrave;", Chr(232))   ' e accent grave
+    s = Replace(s, "&ecirc;", Chr(234))    ' e circonflexe
+    s = Replace(s, "&agrave;", Chr(224))   ' a accent grave
+    s = Replace(s, "&acirc;", Chr(226))    ' a circonflexe
+    s = Replace(s, "&ccedil;", Chr(231))   ' c cedille
+    s = Replace(s, "&ugrave;", Chr(249))   ' u accent grave
+    s = Replace(s, "&ocirc;", Chr(244))    ' o circonflexe
+    s = Replace(s, "&icirc;", Chr(238))    ' i circonflexe
+    s = Replace(s, "&iuml;", Chr(239))     ' i trema
+    s = Replace(s, "&euro;", Chr(128))     ' euro (cp1252)
+    s = Replace(s, "&#8217;", "'")         ' apostrophe typographique
+    s = Replace(s, "&#8230;", "...")       ' points de suspension
+    s = Replace(s, "&#8211;", "-")         ' tiret demi-cadratin
+    s = Replace(s, "&#8212;", "-")         ' tiret cadratin
+    DecodeEntities = s
+End Function
+
+' Normalise les espaces et lignes vides multiples du texte final.
+Private Function CleanText(ByVal s As String) As String
+    ' Uniformiser les fins de ligne
+    s = Replace(s, vbCr & vbLf, vbLf)
+    s = Replace(s, vbCr, vbLf)
+
+    ' Reduire les espaces / tabulations multiples sur chaque ligne
+    Do While InStr(s, "  ") > 0
+        s = Replace(s, "  ", " ")
+    Loop
+    s = Replace(s, vbTab, " ")
+
+    ' Reduire les lignes vides multiples (3+ -> 2)
+    Do While InStr(s, vbLf & vbLf & vbLf) > 0
+        s = Replace(s, vbLf & vbLf & vbLf, vbLf & vbLf)
+    Loop
+
+    ' Re-convertir en CRLF pour le presse-papiers Windows
+    s = Replace(s, vbLf, vbCrLf)
+
+    CleanText = HtmlTrim(s)
+End Function
+
+' Trim etendu : retire espaces, tabs et sauts de ligne en bordure.
+Private Function HtmlTrim(ByVal s As String) As String
+    Dim chrs As String
+    chrs = " " & vbCr & vbLf & vbTab
+
+    Do While Len(s) > 0
+        If InStr(chrs, Left$(s, 1)) > 0 Then
+            s = Mid$(s, 2)
+        Else
+            Exit Do
+        End If
+    Loop
+    Do While Len(s) > 0
+        If InStr(chrs, Right$(s, 1)) > 0 Then
+            s = Left$(s, Len(s) - 1)
+        Else
+            Exit Do
+        End If
+    Loop
+
+    HtmlTrim = s
+End Function
+
+' Replace insensible a la casse (pour les balises type </P> vs </p>).
+Private Function ReplaceCaseInsensitive(ByVal s As String, ByVal searchStr As String, _
+                                     ByVal replaceStr As String) As String
+    Dim res As String
+    Dim lc As String, lcCherche As String
+    Dim p As Long, depart As Long
+
+    lcCherche = LCase$(searchStr)
+    depart = 1
+    res = ""
+
+    Do
+        lc = LCase$(s)
+        p = InStr(depart, lc, lcCherche)
+        If p = 0 Then
+            res = res & Mid$(s, depart)
+            Exit Do
+        End If
+        res = res & Mid$(s, depart, p - depart) & replaceStr
+        depart = p + Len(searchStr)
+    Loop
+
+    ReplaceCaseInsensitive = res
+End Function
+
+
+' ---------------------------------------------------------------------
+' PRESSE-PAPIERS
+' v3.1 (F5-19) : ecriture directe par l'API Windows, en Unicode
+' (CF_UNICODETEXT). Avant : fichier temporaire puis "cmd /c clip <
+' fichier", soit une invite de commandes lancee depuis Outlook (motif
+' surveille par l'EDR) et le texte du mail pose dans %TEMP%.
+' ---------------------------------------------------------------------
+
+' True si le presse-papiers contient le texte ; False sinon (l'appelant
+' arrete l'envoi : jamais de collage de l'ancien contenu).
+Private Function PutInClipboard(ByVal text As String) As Boolean
+    Dim hMem As LongPtr, pMem As LongPtr
+    Dim nBytes As LongPtr
+    Dim opened As Boolean, tries As Long
+
+    On Error GoTo ErrH
+    PutInClipboard = False
+
+    ' Bloc memoire deplacable, mis a zero (le zero final termine la chaine).
+    nBytes = CLngPtr(Len(text) + 1) * 2
+    hMem = GlobalAlloc(GMEM_MOVEABLE_ZEROINIT, nBytes)
+    If hMem = 0 Then
+        modDebugLog.DError MOD_NAME, "PutInClipboard : GlobalAlloc a echoue"
+        Exit Function
+    End If
+    pMem = GlobalLock(hMem)
+    If pMem = 0 Then
+        GlobalFree hMem
+        modDebugLog.DError MOD_NAME, "PutInClipboard : GlobalLock a echoue"
+        Exit Function
+    End If
+    If Len(text) > 0 Then CopyMemory pMem, StrPtr(text), CLngPtr(Len(text)) * 2
+    GlobalUnlock hMem
+
+    ' Le presse-papiers peut etre tenu un instant par une autre application.
+    For tries = 1 To 5
+        If OpenClipboard(0) <> 0 Then
+            opened = True
+            Exit For
+        End If
+        modCommon.SleepMs 50
+    Next tries
+    If Not opened Then
+        GlobalFree hMem
+        modDebugLog.DError MOD_NAME, "PutInClipboard : presse-papiers occupe (OpenClipboard)"
+        Exit Function
+    End If
+
+    EmptyClipboard
+    If SetClipboardData(CF_UNICODETEXT, hMem) = 0 Then
+        CloseClipboard
+        GlobalFree hMem                ' non remis a Windows : a liberer ici
+        modDebugLog.DError MOD_NAME, "PutInClipboard : SetClipboardData a echoue"
+        Exit Function
+    End If
+    CloseClipboard                     ' le bloc appartient desormais a Windows
+
+    PutInClipboard = True
+    Exit Function
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "PutInClipboard error " & _
+        Err.Number & " - " & Err.Description
+    If opened Then CloseClipboard
+    PutInClipboard = False
+End Function
+
+
+' ---------------------------------------------------------------------
+' NAVIGATEUR + SENDKEYS
+' ---------------------------------------------------------------------
+
+' Ouvre l'URL dans le navigateur par defaut.
+' v3.1 (F5-19) : Shell.Application.ShellExecute (navigateur par defaut,
+' aucune fenetre de commande) au lieu de "cmd /c start".
+Private Sub OpenUrl(ByVal url As String)
+    Dim sa As Object
+    Set sa = CreateObject("Shell.Application")
+    sa.ShellExecute url
+End Sub
+
+' Attente en millisecondes. v3.1 : modCommon.SleepMs (vraie attente par
+' tranches de 50 ms, qui laisse Outlook traiter ses messages) au lieu
+' d'une boucle DoEvents a vide.
+Private Sub WaitMs(ByVal ms As Long)
+    modCommon.SleepMs ms
+End Sub
+
+' Colle (Ctrl+V) puis, si demande, valide (Entree) dans la fenetre
+' qui a actuellement le focus (= le navigateur, en principe).
+Private Sub PasteAndConfirm(ByVal withEnter As Boolean)
+    ' Petit delai supplementaire pour stabiliser le focus
+    WaitMs 300
+    SendKeys "^v", True
+    If withEnter Then
+        WaitMs 300
+        SendKeys "~", True       ' ~ = Entree
+    End If
+End Sub
+
+
+' ---------------------------------------------------------------------
+' CONFIG HELPER
+' ---------------------------------------------------------------------
+
+Private Function ReadUrl(ByVal keyName As String, ByVal defaultVal As String) As String
+    Dim v As String
+    v = modConfig.Cfg(keyName, defaultVal)
+    If Len(Trim$(v)) = 0 Then v = defaultVal
+    ReadUrl = v
+End Function
+
+' Prompt de contexte place devant le corps du mail.
+' Accents encodes via Chr() (ASCII strict dans le code source).
+'   E_aigu = Chr(201) ; e_aigu = Chr(233) ; e_grave = Chr(232)
+'   a_grave = Chr(224) ; u_grave = Chr(249)
+Private Function DefaultPrefix() As String
+    Dim s As String
+    s = T("Corrige ce courriel (orthographe, grammaire, ponctuation) en " & _
+        "conservant le ton et le fond. " & _
+        "Am" & Chr(233) & "liore la tournure g" & Chr(233) & "n" & Chr(233) & _
+        "rale (fluidit" & Chr(233) & ", all" & Chr(232) & "gement des lourdeurs) " & _
+        "uniquement l" & Chr(224) & " o" & Chr(249) & " c'est pertinent. " & _
+        "R" & Chr(233) & "ponds en ne donnant que le texte corrig" & Chr(233) & _
+        ", sans commentaire.", _
+        "Correct this email (spelling, grammar, punctuation) while keeping the " & _
+        "tone and substance. Improve the overall phrasing (fluency, removing " & _
+        "clumsiness) only where relevant. Reply with the corrected text only, " & _
+        "no comment.")
+    DefaultPrefix = s
+End Function

@@ -1,0 +1,2068 @@
+Option Explicit
+
+' =====================================================================
+' modReplyInPlace v12.3
+' Purpose (EN): files sent Reply/ReplyAll/Forward messages into the parent
+'   mail's folder. On draft creation it records the parent folder (resolved
+'   from the Explorer selection, open inspectors, or the conversation tree)
+'   keyed by ConversationIndex; on send, TryMoveSentItem moves the item there
+'   and shows a non-blocking toast. System folders (Sent/Drafts/...) are
+'   excluded via a per-store cached set of EntryIDs for O(1) checks.
+'   v10: when no folder was memorized (state lost to a VBE recompile or an
+'   Outlook restart, draft sent later, mail sent from a phone...), falls
+'   back to the folder of the most recent ALREADY-FILED message of the same
+'   thread, via the server-side Exchange conversation index
+'   (Conversation.GetTable - same pattern as modMailResponseTracker v4.5).
+'
+' Range les Reply/ReplyAll/Forward dans le dossier du mail parent.
+' Le dossier parent est memorise au brouillon (cle ConversationIndex) puis
+' le message envoye y est deplace par TryMoveSentItem.
+' v10 : si aucun post-it memorise (etat perdu : Ctrl+S VBE, redemarrage,
+' brouillon tardif, envoi depuis le telephone), repli sur le dossier du
+' message deja classe le plus recent du MEME FIL (index de conversations
+' Exchange, cote serveur). Le classement par code et le prompt QuickMove
+' restent les replis suivants, inchanges.
+'
+' v12.3 (2026-12-23) : arrets d'Outlook a l'envoi (4 arrets les 15 et
+'   16/12, tous pendant le rangement d'un mail tout juste envoye) :
+'   (a) UNE SEULE BOITE : le rangement automatique ne sort plus jamais un
+'       mail de la boite personnelle. Reponse a un mail d'une autre boite
+'       (partagee, archive), ou mail envoye au nom d'une autre boite : il
+'       reste dans les Elements envoyes (LeftInSent), sans aucun appel a
+'       l'autre boite. Avant : le dossier du mail d'origine etait memorise
+'       meme dans une autre boite, et la reponse y etait deplacee des
+'       l'envoi. En quatre mois de journal, aucun de ces deplacements n'a
+'       abouti.
+'   (b) Lecture du fil : les lignes d'une autre boite sont ecartees par leur
+'       colonne "boite" (PR_STORE_ENTRYID), sans demander leur dossier. Avant :
+'       GetFolderFromID etait appele avec l'identifiant de la boite
+'       personnelle pour un dossier d'une autre boite.
+'   (c) PAUSE : un mail encore note "en cours" au demarrage (Outlook s'est
+'       arrete pendant son rangement) met le rangement automatique des
+'       envoyes en pause PAUSE_HOURS heures (registre
+'       Toolkit\SentCatchUp\PausedUntil) : envois et rattrapage du demarrage.
+'       Les mails restent dans les Elements envoyes. Fin anticipee : macro
+'       ResumeSentFiling (Alt+F8).
+'   (d) La marque "mail en cours" porte aussi l'objet (abrege) et l'etape :
+'       apres un arret, le journal dit quel mail et a quel moment. Elle est
+'       posee avant tout acces au mail (FilingBegin / FilingEnd, appeles par
+'       ThisOutlookSession v10.23) et couvre aussi le classement par code.
+'   (e) SysIDsForStore : une boite dont AUCUN dossier systeme n'est lisible
+'       (archive .pst) est traitee comme illisible, donc exclue. Avant : sa
+'       boite de reception et ses elements envoyes passaient pour des
+'       dossiers de classement (journal du 15/10 et du 27/10).
+'   (f) FiledTodayInThread : fils ou une de mes reponses a ete rangee
+'       aujourd'hui (lu par modReplyGreeting v1.4).
+' v12.2 (2026-12-10) : robustesse 12/2026 (arrets d'Outlook au demarrage,
+'   25 s apres l'ouverture, dans le rattrapage des envoyes ; constats 1, 2,
+'   4 et 5 de la relecture du 10/12) :
+'   (a) ThreadTargetFolder ne lit plus que la TABLE de la conversation
+'       (dossier, date et classe de chaque ligne, par Columns.Add) :
+'       plus aucun element du fil n'est ouvert. Avant : un GetItemFromID
+'       par ligne, jusqu'a 500 par mail envoye, quel que soit l'element
+'       (brouillon, element d'une autre boite, mail en cours d'envoi), a
+'       chaque envoi et au rattrapage du demarrage. Un dossier n'est resolu
+'       et controle qu'une fois par appel. Si la table refuse la colonne
+'       "dossier" ou ne rend aucun dossier : repli sur l'ancienne lecture,
+'       plafonnee (60 lignes, 3 s), avec une ligne au journal.
+'   (b) CatchUpRecentSent : le mail en cours est note dans le registre
+'       (Toolkit\SentCatchUp\InFlight) avant d'etre touche, efface apres.
+'       Un mail reste note = Outlook s'est arrete pendant son traitement :
+'       il est mis de cote 3 jours (Skip) et annonce par un toast, le
+'       rattrapage continue sans lui. Plafonds : 40 mails et 8 s par
+'       rattrapage. Un mail sorti des Elements envoyes entre la collecte et
+'       le traitement est ignore. TryMoveSentItem note de meme le mail
+'       qu'il traite (envoi compris). SetAsideInterruptedMail : meme mise
+'       de cote, faite des le demarrage d'Outlook.
+'   (c) TryMoveSentItem : un meme mail n'est plus traite deux fois en meme
+'       temps (arrivee dans les Elements envoyes + rattrapage).
+'   (d) FindParentInConversation : parcours borne (300 noeuds, 2 s).
+'   (e) ThreadFolderCheck (Alt+F8) : controle en LECTURE SEULE du fil du
+'       mail selectionne (lecture par la table acceptee ou non, lignes,
+'       dossier retenu, duree). Ne deplace et ne modifie rien.
+' v12.1 (2026-11-16) : audit 11/2026 - F10-10 / F3-20, F10-06, F3-08,
+'   F3-18 :
+'   (a) TryMoveSentItem lit l'index de conversation A PART : s'il est
+'       illisible (erreur -2147221233, 7 envois le 05/10), le repli "dossier
+'       du fil" est tente au lieu d'abandonner tout le classement (F10-10).
+'   (b) MoveAndNotify deplace par modQuickMove.MoveItemTo : l'element
+'       renvoye par Move est garde, la file "attente de reponse" suit le
+'       nouvel EntryID (F10-06) et le classement est annulable par
+'       QuickMoveUndo (F3-08 ; sauf rattrapage de masse). Toast seulement
+'       si le deplacement a reussi.
+'   (c) Code mort retire (F3-18) : EnsureSysCache et ses six variables
+'       (gSysIDsCache, gSentRoot...), plus lues depuis le pack v3 ; 13
+'       appels MAPI et une ligne de journal en moins a chaque
+'       initialisation. L'exclusion reste calculee par boite.
+'   (d) integration - F10-13 : "SysCache invalide", "Memorise
+'       parentCI" et "Cible via fil" au niveau DEBUG (la ligne "Range"
+'       dit deja ou le mail est parti).
+' v12 (2026-06-16) : deux toasts manquants corriges sur les envois.
+'   (Trou A) ResolveMemorizedTarget consommait le post-it (gTargets.Remove)
+'     AVANT de valider le dossier. Si la resolution echouait (cible
+'     introuvable ou jugee exclue), le post-it etait perdu et on basculait
+'     sur le repli ThreadTargetFolder, plus fragile -> deplacement parfois
+'     rate -> pas de toast. Desormais la cle n'est retiree qu'apres avoir
+'     confirme un dossier valide et non exclu.
+'   (Trou B) ThreadTargetFolder ne classait QUE sur ReceivedTime ; un mail
+'     ENVOYE (ReceivedTime vide) deja range dans le dossier n'etait jamais
+'     retenu comme cible. Un fil constitue uniquement de nos propres envois
+'     ne donnait donc aucune cible -> ni deplacement ni toast. On prend une
+'     date de repli (SentOn, CreationTime, LastModificationTime).
+' (Historique des versions -> CHANGELOG.)
+' =====================================================================
+
+Private Const MOD_NAME As String = "ReplyInPlace"
+Private Const MOD_VERSION As String = "v12.3 - 2026-12-23"
+Private Const CATCHUP_HOURS As Long = 48      ' fenetre du rattrapage des envoyes (iOS)
+
+' v12.2 (constat 2) : plafonds du rattrapage des envoyes.
+Private Const CATCHUP_MAX_ITEMS As Long = 40     ' mails examines par rattrapage (les plus recents)
+Private Const CATCHUP_BUDGET_MS As Long = 8000   ' duree maximale d'un rattrapage
+' v12.2 : mail en cours et mails mis de cote, registre (SaveSetting)
+' Toolkit\SentCatchUp : InFlight = EntryID du mail en cours de traitement ;
+' Skip = "aaaammjj|EntryID;aaaammjj|EntryID;...".
+Private Const REG_APP As String = "Toolkit"
+Private Const REG_CATCHUP As String = "SentCatchUp"
+Private Const SKIP_DAYS As Long = 3              ' duree de mise de cote d'un mail
+Private Const SKIP_MAX As Long = 20              ' mails mis de cote gardes au plus
+' v12.3 : pause du rangement automatique apres un arret d'Outlook pendant un
+' rangement. Registre Toolkit\SentCatchUp : PausedUntil = "aaaa-mm-jj hh:nn:ss"
+' ("" = pas de pause) ; InFlightInfo = "objet abrege|etape" du mail en cours.
+Private Const PAUSE_HOURS As Long = 24
+
+' v12.2 (constat 1) : lecture du fil par la table de la conversation.
+Private Const THREAD_MAX_ROWS As Long = 500      ' lignes lues par fil
+Private Const THREAD_BUDGET_MS As Long = 3000    ' duree maximale de la lecture d'un fil
+Private Const THREAD_LEGACY_ROWS As Long = 60    ' repli element par element : lignes au plus
+Private Const THREAD_TABLE_REFUSED As Long = 0   ' table absente ou colonne "dossier" refusee
+Private Const THREAD_TABLE_OK As Long = 1
+Private Const THREAD_TABLE_BLIND As Long = 2     ' colonne acceptee mais aucun dossier rendu
+Private Const PR_PARENT_EID As String = "http://schemas.microsoft.com/mapi/proptag/0x0E090102"
+Private Const PR_DELIVERY_TIME As String = "http://schemas.microsoft.com/mapi/proptag/0x0E060040"
+Private Const PR_SUBMIT_TIME As String = "http://schemas.microsoft.com/mapi/proptag/0x00390040"
+Private Const PR_MSG_CLASS As String = "http://schemas.microsoft.com/mapi/proptag/0x001A001F"
+' v12.3 : boite de chaque ligne du fil ; adresse au nom de laquelle un mail part.
+Private Const PR_STORE_EID As String = "http://schemas.microsoft.com/mapi/proptag/0x0FFB0102"
+Private Const PR_SENT_REPR_SMTP As String = "http://schemas.microsoft.com/mapi/proptag/0x5D02001F"
+' v12.3 : post-it d'un mail d'une AUTRE boite ("*|sid" au lieu de "eid|sid").
+Private Const OTHER_BOX As String = "*"
+
+' v12.2 (constat 5) : parcours borne de l'arbre d'une conversation.
+Private Const WALK_MAX_NODES As Long = 300
+Private Const WALK_BUDGET_MS As Long = 2000
+
+' v12.2 (constat 4) : valeur rendue par BusyEnter quand le mail est deja en
+' cours de traitement.
+Private Const BUSY_ALREADY As String = "*"
+
+Private gTargets As Object
+Private gDefaultStoreID As String
+Private gDefaultBoxName As String      ' v12.3 : nom de la boite personnelle (tete des chemins)
+
+' v12.3 : fin de la pause (0 = aucune), lue une fois par session.
+Private mPauseUntil As Date
+Private mPauseLoaded As Boolean
+' v12.3 : le dernier TryMoveSentItem a decide que le mail reste dans les
+' Elements envoyes (autre boite, ou pause) : pas d'autre tentative.
+Private mLeftInSent As Boolean
+' v12.3 : fils ou une de mes reponses a ete rangee aujourd'hui.
+Private mFiledToday As Object          ' Scripting.Dictionary
+Private mFiledDay As Date
+
+' v12.2 (constat 4) : EntryID des mails en cours de traitement par
+' TryMoveSentItem (arrivee dans les Elements envoyes et rattrapage du
+' demarrage peuvent se chevaucher).
+Private mBusy As Object
+' v12.2 (constat 2) : EntryID du mail note "en cours de traitement" dans le
+' registre (InFlightMark), "" si aucun.
+Private mInFlight As String
+Private mInFlightSubject As String     ' v12.3 : objet abrege de ce mail
+' v12.3 : objet et etape du mail trouve "en cours" au demarrage (toast).
+Private mLastStopSubject As String
+' v12.2 : une ligne de journal par session pour le mode de lecture du fil.
+Private mThreadTableLogged As Boolean
+Private mThreadFallbackLogged As Boolean
+
+' v12.1 (F3-18) : l'ancien cache v8 de la seule boite par defaut
+' (gSysIDsCache, gSentRoot, gDraftRoot, gDelRoot, gJunkRoot, gOutRoot et
+' EnsureSysCache) est supprime : plus lu depuis le pack v3 (cache PAR BOITE
+' ci-dessous).
+
+' Pack v3 (C8) : MULTIBOITE. Les post-its memorisent EntryID + StoreID du
+' dossier parent (cle "eid|sid") et l'exclusion des dossiers systeme est
+' calculee PAR BOITE (gSysByStore : StoreID -> Dictionary EntryID->True ;
+' gRootsByStore : StoreID & "|" & type -> dossier racine pour IsDescendantOf).
+' Avant : tout dossier hors boite par defaut etait exclu, donc une reponse a
+' un mail range dans une boite partagee n'etait jamais classee.
+Private gSysByStore As Object
+Private gRootsByStore As Object
+Private Const SYS_TYPES As String = "6,5,16,3,23,4,9,10"    ' Inbox,Sent,Drafts,Deleted,Junk,Outbox,Calendar,Contacts
+Private Const DESC_TYPES As String = "5,16,3,23,4"           ' racines testees par descendance
+
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+Public Sub EnsureInit()
+    If gTargets Is Nothing Then
+        Set gTargets = CreateObject("Scripting.Dictionary")
+    End If
+    If Len(gDefaultStoreID) = 0 Then
+        On Error Resume Next
+        gDefaultStoreID = Application.GetNamespace("MAPI").GetDefaultFolder(olFolderInbox).StoreID
+        On Error GoTo 0
+    End If
+    If Len(gDefaultBoxName) = 0 Then
+        On Error Resume Next
+        gDefaultBoxName = MailboxNameOf(Application.GetNamespace("MAPI").GetDefaultFolder(olFolderInbox))
+        On Error GoTo 0
+    End If
+    ' v12.1 (F3-18) : plus d'EnsureSysCache ici. Le cache des dossiers
+    ' systeme est construit PAR BOITE, a la demande (SysIDsForStore).
+End Sub
+
+'=============================================================================
+' InvalidateSysCache - v8 (v12.1 : cache par boite seulement)
+' Invalide le cache des dossiers systeme ; il est reconstruit, boite par
+' boite, au prochain IsExcludedFolder. Appele par RebindEvents ; appelable
+' depuis le VBE si on suspecte un cache obsolete (rare : les EntryID
+' systeme ne changent pas en cours de session).
+'=============================================================================
+Public Sub InvalidateSysCache()
+    Set gSysByStore = Nothing
+    Set gRootsByStore = Nothing
+    modDebugLog.DDebug MOD_NAME, "SysCache invalide"
+End Sub
+
+Public Sub OnNewInspector(ByVal Inspector As Object)
+    On Error GoTo ErrH
+    If Inspector Is Nothing Then Exit Sub
+    Dim itm As Object
+    Set itm = Inspector.CurrentItem
+    If itm Is Nothing Then Exit Sub
+    ProcessDraft itm, Inspector, "NewInspector"
+    Exit Sub
+ErrH:
+    modDebugLog.DError MOD_NAME, "OnNewInspector error " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+Public Sub OnInlineResponse(ByVal Item As Object)
+    On Error GoTo ErrH
+    If Item Is Nothing Then Exit Sub
+    ProcessDraft Item, Nothing, "InlineResponse"
+    Exit Sub
+ErrH:
+    modDebugLog.DError MOD_NAME, "OnInlineResponse error " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+Private Sub ProcessDraft(ByVal itm As Object, ByVal Inspector As Object, _
+                         ByVal source As String)
+    On Error GoTo ErrH
+    EnsureInit
+    
+    If Not (TypeOf itm Is Outlook.MailItem) Then Exit Sub
+    
+    Dim mi As Outlook.MailItem
+    Set mi = itm
+    
+    If Len(mi.entryID) > 0 Then Exit Sub
+    
+    Dim draftCI As String
+    draftCI = mi.ConversationIndex
+    If Len(draftCI) <= 44 Then Exit Sub
+    
+    modDebugLog.DTrace MOD_NAME, source & " - draft CI=" & Left(draftCI, 60) & _
+        IIf(Len(draftCI) > 60, "...", "")
+    
+    Dim parentItem As Object
+    Set parentItem = Nothing
+    
+    Set parentItem = FindParentFromExplorer(draftCI)
+    If Not parentItem Is Nothing Then
+        modDebugLog.DTrace MOD_NAME, "  parent via Explorer : " & parentItem.subject
+    End If
+    
+    If parentItem Is Nothing Then
+        Set parentItem = FindParentFromInspectors(Inspector, draftCI)
+        If Not parentItem Is Nothing Then
+            modDebugLog.DTrace MOD_NAME, "  parent via Inspectors : " & parentItem.subject
+        End If
+    End If
+    
+    If parentItem Is Nothing Then
+        Set parentItem = FindParentInConversation(mi)
+        If Not parentItem Is Nothing Then
+            modDebugLog.DTrace MOD_NAME, "  parent via Conversation : " & parentItem.subject
+        End If
+    End If
+    
+    If parentItem Is Nothing Then
+        modDebugLog.DDebug MOD_NAME, "  Aucun parent trouve, abandon"
+        Exit Sub
+    End If
+    
+    Dim parentFolder As Object
+    On Error Resume Next
+    Set parentFolder = parentItem.parent
+    On Error GoTo ErrH
+    If parentFolder Is Nothing Then Exit Sub
+    
+    Dim parentCI As String
+    parentCI = ""
+    On Error Resume Next
+    parentCI = parentItem.ConversationIndex
+    On Error GoTo ErrH
+    
+    ' Pack v3 (C8) : EntryID + StoreID du dossier parent.
+    Dim parentSID As String
+    parentSID = ""
+    On Error Resume Next
+    parentSID = parentFolder.StoreID
+    On Error GoTo ErrH
+    
+    ' v12.3 : mail d'une AUTRE boite (partagee, archive). La reponse part de
+    ' la boite personnelle et y reste : seule la boite est notee, sans aucun
+    ' autre appel a la boite d'origine (ses dossiers systeme ne sont plus lus
+    ' a l'ouverture de la reponse).
+    If Not InMyMailbox(parentFolder) Then
+        If Len(parentCI) > 0 Then gTargets(parentCI) = OTHER_BOX & "|" & parentSID
+        modDebugLog.DDebug MOD_NAME, "  Mail d'une autre boite (" & MailboxNameOf(parentFolder) & _
+            ") : la reponse restera dans les Elements envoyes"
+        Exit Sub
+    End If
+    
+    If IsExcludedFolder(parentFolder) Then
+        modDebugLog.DDebug MOD_NAME, "  Dossier parent exclu : " & parentFolder.FolderPath
+        Exit Sub
+    End If
+    
+    If Len(parentCI) = 0 Then Exit Sub
+    gTargets(parentCI) = parentFolder.entryID & "|" & parentSID
+    modDebugLog.DDebug MOD_NAME, "Memorise parentCI=" & Left(parentCI, 44) & _
+        "... -> " & parentFolder.FolderPath
+    Exit Sub
+
+ErrH:
+    modDebugLog.DError MOD_NAME, "ProcessDraft error " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+Private Function FindParentFromExplorer(ByVal draftCI As String) As Object
+    Set FindParentFromExplorer = Nothing
+    On Error GoTo Done
+    Dim exp As Object
+    Set exp = Application.ActiveExplorer
+    If exp Is Nothing Then Exit Function
+    Dim sel As Object
+    Set sel = exp.Selection
+    If sel Is Nothing Then Exit Function
+    If sel.count = 0 Then Exit Function
+    Dim i As Long
+    Dim candidate As Object
+    For i = 1 To sel.count
+        Set candidate = Nothing
+        On Error Resume Next
+        Set candidate = sel.Item(i)
+        On Error GoTo Done
+        If Not candidate Is Nothing Then
+            If TypeOf candidate Is Outlook.MailItem Then
+                If IsDraftChildOf(draftCI, candidate.ConversationIndex) Then
+                    Set FindParentFromExplorer = candidate
+                    Exit Function
+                End If
+            End If
+        End If
+    Next i
+Done:
+End Function
+
+Private Function FindParentFromInspectors(ByVal currentInsp As Object, _
+                                          ByVal draftCI As String) As Object
+    Set FindParentFromInspectors = Nothing
+    On Error GoTo Done
+    Dim insps As Object
+    Set insps = Application.Inspectors
+    If insps Is Nothing Then Exit Function
+    Dim i As Long
+    Dim insp As Object
+    Dim itm As Object
+    For i = 1 To insps.count
+        Set insp = Nothing
+        On Error Resume Next
+        Set insp = insps.Item(i)
+        On Error GoTo Done
+        If insp Is Nothing Then GoTo ContinueLoop
+        If Not currentInsp Is Nothing Then
+            If insp Is currentInsp Then GoTo ContinueLoop
+        End If
+        Set itm = Nothing
+        On Error Resume Next
+        Set itm = insp.CurrentItem
+        On Error GoTo Done
+        If itm Is Nothing Then GoTo ContinueLoop
+        If Not (TypeOf itm Is Outlook.MailItem) Then GoTo ContinueLoop
+        If Len(itm.entryID) = 0 Then GoTo ContinueLoop
+        If IsDraftChildOf(draftCI, itm.ConversationIndex) Then
+            Set FindParentFromInspectors = itm
+            Exit Function
+        End If
+ContinueLoop:
+    Next i
+Done:
+End Function
+
+Private Function IsDraftChildOf(ByVal draftCI As String, ByVal parentCI As String) As Boolean
+    IsDraftChildOf = False
+    If Len(parentCI) = 0 Or Len(draftCI) = 0 Then Exit Function
+    If Len(parentCI) >= Len(draftCI) Then Exit Function
+    If StrComp(Left(draftCI, Len(parentCI)), parentCI, vbBinaryCompare) <> 0 Then Exit Function
+    IsDraftChildOf = True
+End Function
+
+Private Function FindParentInConversation(ByVal draftItem As Object) As Object
+    Dim conv As Object, rootItems As Object
+    Dim draftCI As String, parentCI As String
+    Dim bestMatch As Object
+    Dim bestLen As Long
+
+    Set FindParentInConversation = Nothing
+    On Error GoTo Done
+
+    draftCI = draftItem.ConversationIndex
+    If Len(draftCI) < 44 Then Exit Function
+    parentCI = Left(draftCI, Len(draftCI) - 10)
+    Set conv = draftItem.GetConversation
+    If conv Is Nothing Then Exit Function
+    Set rootItems = conv.GetRootItems
+    If rootItems Is Nothing Then Exit Function
+
+    ' v12.2 (constat 5) : parcours BORNE (noeuds et duree). Un fil dont les
+    ' mails existent en plusieurs exemplaires faisait exploser le nombre de
+    ' passages, sans aucune limite. Au plafond, on garde le meilleur parent
+    ' deja trouve. nodes > WALK_MAX_NODES = arret demande.
+    Dim nodes As Long
+    Dim walkStart As Double
+    nodes = 0
+    walkStart = modCommon.TickMs()
+
+    bestLen = 0
+    Set bestMatch = Nothing
+    Dim i As Long
+    For i = 1 To rootItems.count
+        If nodes > WALK_MAX_NODES Then Exit For
+        ScanConversationBranch conv, rootItems.Item(i), parentCI, bestMatch, bestLen, nodes, walkStart
+    Next i
+    If nodes > WALK_MAX_NODES Then
+        modDebugLog.DDebug MOD_NAME, "FindParentInConversation : parcours arrete au plafond (" & _
+            WALK_MAX_NODES & " noeuds ou " & WALK_BUDGET_MS & " ms)"
+    End If
+    Set FindParentInConversation = bestMatch
+Done:
+End Function
+
+Private Sub ScanConversationBranch(ByVal conv As Object, ByVal node As Object, _
+                                   ByVal parentCI As String, _
+                                   ByRef bestMatch As Object, ByRef bestLen As Long, _
+                                   ByRef nodes As Long, ByVal walkStart As Double)
+    On Error GoTo Skip
+    If node Is Nothing Then Exit Sub
+
+    ' v12.2 (constat 5) : plafond de noeuds et de duree.
+    If nodes > WALK_MAX_NODES Then Exit Sub
+    nodes = nodes + 1
+    If modCommon.ElapsedMs(walkStart) > WALK_BUDGET_MS Then nodes = WALK_MAX_NODES + 1
+    If nodes > WALK_MAX_NODES Then Exit Sub
+
+    If Not (TypeOf node Is Outlook.MailItem) Then GoTo Children
+
+    Dim mi As Outlook.MailItem
+    Set mi = node
+    Dim ci As String
+    ci = mi.ConversationIndex
+
+    If Len(ci) > 0 And Len(ci) <= Len(parentCI) Then
+        If StrComp(Left(parentCI, Len(ci)), ci, vbBinaryCompare) = 0 Then
+            If Len(ci) > bestLen Then
+                Dim pf As Object
+                Set pf = mi.parent
+                If Not pf Is Nothing Then
+                    ' v12.3 : les mails d'une autre boite sont ecartes avant
+                    ' toute lecture de leurs dossiers systeme.
+                    If InMyMailbox(pf) Then
+                        If Not IsExcludedFolder(pf) Then
+                            Set bestMatch = mi
+                            bestLen = Len(ci)
+                        End If
+                    End If
+                End If
+            End If
+        End If
+    End If
+Children:
+    Dim kids As Object
+    Set kids = conv.GetChildren(node)
+    If kids Is Nothing Then Exit Sub
+    Dim j As Long
+    For j = 1 To kids.count
+        If nodes > WALK_MAX_NODES Then Exit For
+        ScanConversationBranch conv, kids.Item(j), parentCI, bestMatch, bestLen, nodes, walkStart
+    Next j
+    Exit Sub
+Skip:
+End Sub
+
+Public Function TryMoveSentItem(ByVal Item As Object, _
+                                Optional ByVal suppressToast As Boolean = False) As Boolean
+    TryMoveSentItem = False
+    mLeftInSent = False
+    Dim busyKey As String
+    Dim outerInFlight As String
+    busyKey = ""
+    outerInFlight = mInFlight      ' marque posee par l'appelant (rattrapage), a remettre en sortie
+    On Error GoTo ErrH
+    EnsureInit
+
+    ' v12.3 : rangement automatique en pause (Outlook s'est arrete pendant un
+    ' rangement) -> le mail n'est pas touche.
+    If SentFilingPaused() Then
+        mLeftInSent = True
+        Exit Function
+    End If
+
+    If Not (TypeOf Item Is Outlook.MailItem) Then Exit Function
+
+    Dim mi As Outlook.MailItem
+    Set mi = Item
+
+    ' v12.2 (constat 4) : un meme mail n'est pas traite deux fois en meme
+    ' temps. L'arrivee dans les Elements envoyes et le rattrapage du
+    ' demarrage peuvent se chevaucher : un appel a Outlook laisse passer les
+    ' evenements et les differes. Le second appel sort sans rien faire.
+    busyKey = BusyEnter(mi)
+    If busyKey = BUSY_ALREADY Then
+        modDebugLog.DDebug MOD_NAME, "TryMoveSentItem : mail deja en cours de traitement, appel ignore"
+        Exit Function
+    End If
+
+    ' v12.2 (constat 2) : mail note "en cours de traitement" dans le registre
+    ' pendant toute la suite. Si Outlook s'arrete ici, le rattrapage du
+    ' demarrage suivant le met de cote au lieu de le reprendre.
+    If Len(busyKey) > 0 Then InFlightMark busyKey
+    InFlightStep "lecture du mail", ShortSubject(mi)
+
+    ' --- Strategie 1 (v9) : dossier memorise au brouillon (post-it) ---
+    ' v12.1 (F10-10 / F3-20) : l'index de conversation est lu A PART. Quand
+    ' la propriete est absente de l'element qui vient d'arriver dans les
+    ' Elements envoyes (erreur -2147221233), la lecture faisait sortir toute
+    ' la fonction par ErrH et la strategie 2, qui n'en a pas besoin, n'etait
+    ' jamais tentee (7 envois non classes le 05/10). ResolveMemorizedTarget
+    ' renvoie Nothing pour une chaine vide.
+    Dim targetFolder As Object
+    Dim sentCI As String
+    sentCI = ""
+    On Error Resume Next
+    sentCI = CStr(mi.ConversationIndex)
+    If Err.Number <> 0 Then
+        modDebugLog.DInfo MOD_NAME, "Index de conversation illisible (err " & Err.Number & _
+            "), repli sur le dossier du fil"
+        sentCI = ""
+    End If
+    Err.Clear
+    On Error GoTo ErrH
+
+    ' v12.3 : reponse a un mail d'une autre boite, ou mail envoye au nom d'une
+    ' autre boite -> il reste dans les Elements envoyes.
+    Dim stayWhy As String
+    stayWhy = ""
+    If StaysInSent(mi, sentCI, stayWhy) Then
+        mLeftInSent = True
+        modDebugLog.DInfo MOD_NAME, "Laisse dans les Elements envoyes (" & stayWhy & ") : '" & ShortSubject(mi) & "'"
+        If Len(busyKey) > 0 Then InFlightMark outerInFlight
+        BusyLeave busyKey
+        Exit Function
+    End If
+
+    InFlightStep "dossier memorise"
+    Set targetFolder = ResolveMemorizedTarget(sentCI)
+
+    ' --- Strategie 2 (v10) : dossier du fil (index de conversations) ---
+    ' Couvre : post-it perdu (Ctrl+S VBE / redemarrage Outlook), brouillon
+    ' envoye plus tard, envoi depuis un autre appareil (synchro),
+    ' ConversationIndex non derive par certains clients. Ne renvoie que des
+    ' dossiers NON EXCLUS : un fil entierement en Reception ou un mail neuf
+    ' ne donnent rien et la chaine continue (classement par code puis
+    ' prompt, inchanges).
+    If targetFolder Is Nothing Then
+        InFlightStep "lecture du fil"
+        Set targetFolder = ThreadTargetFolder(mi)
+        If Not targetFolder Is Nothing Then
+            modDebugLog.DDebug MOD_NAME, "Cible via fil : " & targetFolder.FolderPath
+        End If
+    End If
+
+    If targetFolder Is Nothing Then
+        modDebugLog.DTrace MOD_NAME, "TryMoveSentItem : ni post-it ni fil deja classe"
+    Else
+        TryMoveSentItem = MoveAndNotify(mi, targetFolder, suppressToast)
+        If TryMoveSentItem Then NoteFiledToday sentCI
+    End If
+    If Len(busyKey) > 0 Then InFlightMark outerInFlight
+    BusyLeave busyKey
+    Exit Function
+ErrH:
+    modDebugLog.DError MOD_NAME, "TryMoveSentItem error " & Err.Number & _
+        " - " & Err.Description
+    ' Une erreur interceptee n'est pas un arret d'Outlook : marques retirees.
+    If Len(busyKey) > 0 And busyKey <> BUSY_ALREADY Then InFlightMark outerInFlight
+    BusyLeave busyKey
+End Function
+
+'-----------------------------------------------------------------------------
+' FiledTodayInThread (v12.3) - une de mes reponses de ce fil a-t-elle ete
+' rangee AUJOURD'HUI (session en cours) ? threadKey = 44 premiers caracteres
+' de l'index de conversation. Une reponse rangee n'est plus dans les Elements
+' envoyes : modReplyGreeting v1.4 s'en sert pour ne pas saluer deux fois.
+'-----------------------------------------------------------------------------
+Public Function FiledTodayInThread(ByVal threadKey As String) As Boolean
+    On Error Resume Next
+    FiledTodayInThread = False
+    If mFiledToday Is Nothing Or Len(threadKey) < 44 Then Exit Function
+    If mFiledDay <> Date Then Exit Function
+    FiledTodayInThread = mFiledToday.Exists(Left$(threadKey, 44))
+End Function
+
+Private Sub NoteFiledToday(ByVal sentCI As String)
+    On Error Resume Next
+    If Len(sentCI) < 44 Then Exit Sub
+    If mFiledToday Is Nothing Or mFiledDay <> Date Then
+        Set mFiledToday = CreateObject("Scripting.Dictionary")
+        mFiledDay = Date
+    End If
+    mFiledToday(Left$(sentCI, 44)) = True
+    Err.Clear
+End Sub
+
+'-----------------------------------------------------------------------------
+' BusyEnter / BusyLeave (v12.2, constat 4) - garde "ce mail est deja en
+' cours de traitement" de TryMoveSentItem. BusyEnter renvoie la cle a rendre
+' a BusyLeave : l'EntryID du mail, "" si l'identifiant est illisible (pas de
+' garde possible, on traite comme avant), ou BUSY_ALREADY si un autre appel
+' traite deja ce mail.
+'-----------------------------------------------------------------------------
+Private Function BusyEnter(ByVal mi As Object) As String
+    On Error Resume Next
+    BusyEnter = ""
+    Dim k As String
+    k = ""
+    k = CStr(mi.EntryID)
+    If Len(k) = 0 Then Exit Function
+    If mBusy Is Nothing Then
+        Set mBusy = CreateObject("Scripting.Dictionary")
+        mBusy.CompareMode = 1
+    End If
+    If mBusy.Exists(k) Then
+        BusyEnter = BUSY_ALREADY
+        Exit Function
+    End If
+    mBusy.Add k, True
+    BusyEnter = k
+End Function
+
+Private Sub BusyLeave(ByVal k As String)
+    On Error Resume Next
+    If Len(k) = 0 Then Exit Sub
+    If k = BUSY_ALREADY Then Exit Sub
+    If mBusy Is Nothing Then Exit Sub
+    If mBusy.Exists(k) Then mBusy.Remove k
+End Sub
+
+'=============================================================================
+' ResolveMemorizedTarget - v10 (extraction de la logique v9, inchangee)
+' Match de prefixe ConversationIndex sur les post-its memorises au brouillon
+' (gTargets). Consomme la cle trouvee. Renvoie le dossier cible valide
+' (resolu dans le store par defaut, non exclu) ou Nothing.
+'=============================================================================
+Private Function ResolveMemorizedTarget(ByVal sentCI As String) As Object
+    Set ResolveMemorizedTarget = Nothing
+    On Error GoTo Done
+
+    If gTargets Is Nothing Then Exit Function
+    If gTargets.count = 0 Then Exit Function
+    If Len(sentCI) = 0 Then Exit Function
+
+    Dim bestKey As String
+    bestKey = PostItKey(sentCI)
+
+    If Len(bestKey) = 0 Then
+        modDebugLog.DTrace MOD_NAME, "ResolveMemorizedTarget : aucun post-it"
+        Exit Function
+    End If
+
+    Dim targetEntryID As String, targetStoreID As String, sepPos As Long
+    targetEntryID = CStr(gTargets(bestKey))
+    ' Pack v3 (C8) : "eid|sid" ; un post-it ancien (eid seul) -> boite par defaut.
+    targetStoreID = gDefaultStoreID
+    sepPos = InStr(targetEntryID, "|")
+    If sepPos > 0 Then
+        targetStoreID = Mid$(targetEntryID, sepPos + 1)
+        targetEntryID = Left$(targetEntryID, sepPos - 1)
+        If Len(targetStoreID) = 0 Then targetStoreID = gDefaultStoreID
+    End If
+    ' v12.3 : post-it d'un mail d'une autre boite : aucun dossier a chercher.
+    If targetEntryID = OTHER_BOX Then Exit Function
+
+    ' v12 (Trou A) : NE PAS consommer le post-it avant d'avoir valide le
+    ' dossier. Avant, gTargets.Remove etait appele ici inconditionnellement ;
+    ' si la resolution echouait (GetFolderFromID -> Nothing) ou si le dossier
+    ' etait juge exclu, on renvoyait Nothing MAIS le post-it etait deja
+    ' detruit, forcant le repli fragile ThreadTargetFolder. Desormais on ne
+    ' retire la cle qu'apres avoir confirme un dossier valide et non exclu.
+    If Len(targetEntryID) = 0 Then
+        gTargets.Remove bestKey   ' cle vide : inutile, on la purge
+        Exit Function
+    End If
+
+    Dim ns As Object
+    Set ns = Application.GetNamespace("MAPI")
+    Dim f As Object
+    On Error Resume Next
+    Set f = ns.GetFolderFromID(targetEntryID, targetStoreID)
+    On Error GoTo Done
+    If f Is Nothing Then Exit Function          ' post-it CONSERVE (cible non resolue)
+    If Not InMyMailbox(f) Then Exit Function    ' v12.3 : jamais une autre boite
+    If IsExcludedFolder(f) Then Exit Function   ' post-it CONSERVE (dossier exclu)
+
+    ' Cible valide : on consomme le post-it puis on la renvoie.
+    gTargets.Remove bestKey
+    Set ResolveMemorizedTarget = f
+Done:
+End Function
+
+' Cle du post-it qui correspond a l'index de conversation d'un mail envoye
+' (prefixe le plus long), "" si aucun (v12.3 : extrait de
+' ResolveMemorizedTarget, partage avec StaysInSent).
+Private Function PostItKey(ByVal sentCI As String) As String
+    PostItKey = ""
+    If gTargets Is Nothing Then Exit Function
+    If gTargets.count = 0 Or Len(sentCI) = 0 Then Exit Function
+    Dim k As Variant
+    Dim bestLen As Long
+    bestLen = 0
+    For Each k In gTargets.Keys
+        If Len(CStr(k)) < Len(sentCI) Then
+            If StrComp(Left(sentCI, Len(CStr(k))), CStr(k), vbBinaryCompare) = 0 Then
+                If Len(CStr(k)) > bestLen Then
+                    PostItKey = CStr(k)
+                    bestLen = Len(CStr(k))
+                End If
+            End If
+        End If
+    Next k
+End Function
+
+'=============================================================================
+' StaysInSent (v12.3) - ce mail envoye doit-il rester dans les Elements
+' envoyes ? Oui pour :
+'   - une reponse (ou un transfert) a un mail d'une AUTRE boite (post-it
+'     OTHER_BOX pose a l'ouverture de la reponse) ;
+'   - un mail envoye AU NOM d'une autre boite (adresse representee qui n'est
+'     pas une des miennes). Adresse illisible : mail traite comme le mien.
+' why : motif pour le journal. Aucun appel a l'autre boite.
+'=============================================================================
+Private Function StaysInSent(ByVal mi As Object, ByVal sentCI As String, ByRef why As String) As Boolean
+    On Error Resume Next
+    StaysInSent = False
+    why = ""
+    Dim key As String
+    Dim addr As String
+    key = PostItKey(sentCI)
+    If Len(key) > 0 Then
+        If Left$(CStr(gTargets(key)), 2) = OTHER_BOX & "|" Then
+            why = "reponse a un mail d'une autre boite"
+            StaysInSent = True
+            Exit Function
+        End If
+    End If
+    addr = ""
+    addr = CStr(mi.PropertyAccessor.GetProperty(PR_SENT_REPR_SMTP))
+    Err.Clear
+    If InStr(addr, "@") > 0 Then
+        If Not modSmtp.IsMyAddress(addr) Then
+            why = "envoye au nom d'une autre boite"
+            StaysInSent = True
+        End If
+    End If
+    Err.Clear
+End Function
+
+' Le dernier TryMoveSentItem a-t-il decide que le mail reste dans les
+' Elements envoyes (autre boite, pause) ? Lu par ThisOutlookSession juste
+' apres l'appel : pas de classement par code non plus (v12.3).
+Public Property Get LeftInSent() As Boolean
+    LeftInSent = mLeftInSent
+End Property
+
+'=============================================================================
+' Boite d'un dossier (v12.3).
+'   MailboxNameOf : nom affiche de la boite, lu en tete du chemin
+'                   ("\\boite\dossier\...") ; "" si illisible.
+'   SameMailbox   : deux dossiers sont-ils dans la meme boite ? Identifiants
+'                   de boite egaux, ou a defaut meme nom de boite. Dans le
+'                   doute (rien de lisible) : False.
+'   InMyMailbox   : le dossier est-il dans la boite personnelle ?
+'=============================================================================
+Public Function MailboxNameOf(ByVal f As Object) As String
+    On Error Resume Next
+    MailboxNameOf = ""
+    If f Is Nothing Then Exit Function
+    Dim p As String
+    Dim n As Long
+    p = ""
+    p = CStr(f.FolderPath)
+    If Left$(p, 2) <> "\\" Then Exit Function
+    n = InStr(3, p, "\")
+    If n = 0 Then n = Len(p) + 1
+    MailboxNameOf = Mid$(p, 3, n - 3)
+    Err.Clear
+End Function
+
+Public Function SameMailbox(ByVal fA As Object, ByVal fB As Object) As Boolean
+    On Error Resume Next
+    SameMailbox = False
+    If fA Is Nothing Or fB Is Nothing Then Exit Function
+    Dim sA As String
+    Dim sB As String
+    sA = ""
+    sB = ""
+    sA = CStr(fA.StoreID)
+    sB = CStr(fB.StoreID)
+    If Len(sA) > 0 And Len(sB) > 0 Then
+        If StrComp(sA, sB, vbTextCompare) = 0 Then
+            SameMailbox = True
+            Exit Function
+        End If
+    End If
+    sA = MailboxNameOf(fA)
+    sB = MailboxNameOf(fB)
+    If Len(sA) > 0 And Len(sB) > 0 Then SameMailbox = (StrComp(sA, sB, vbTextCompare) = 0)
+    Err.Clear
+End Function
+
+Private Function InMyMailbox(ByVal f As Object) As Boolean
+    On Error Resume Next
+    InMyMailbox = False
+    If f Is Nothing Then Exit Function
+    EnsureInit
+    Dim s As String
+    s = ""
+    s = CStr(f.StoreID)
+    If Len(s) > 0 And Len(gDefaultStoreID) > 0 Then
+        If StrComp(s, gDefaultStoreID, vbTextCompare) = 0 Then
+            InMyMailbox = True
+            Exit Function
+        End If
+    End If
+    s = MailboxNameOf(f)
+    If Len(s) > 0 And Len(gDefaultBoxName) > 0 Then InMyMailbox = (StrComp(s, gDefaultBoxName, vbTextCompare) = 0)
+    Err.Clear
+End Function
+
+'=============================================================================
+' ThreadTargetFolder - v10 ; v12.2 : lecture par la table
+' Dossier du message DEJA CLASSE le plus recent du meme fil, ou Nothing.
+' "Deja classe" = IsExcludedFolder = False (hors Reception / Envoyes /
+' Brouillons / Indesirables / Supprimes / Boite d'envoi de sa boite).
+' Mecanique : MailItem.GetConversation -> Conversation.GetTable (index de
+' conversations Exchange : enumeration limitee aux elements du fil).
+'
+' v12.2 (constat 1) : les elements du fil ne sont plus OUVERTS. Dossier,
+' date et classe de chaque ligne sont lus dans la table, par des colonnes
+' ajoutees (Columns.Add : PR_PARENT_ENTRYID, PR_MESSAGE_DELIVERY_TIME,
+' PR_CLIENT_SUBMIT_TIME, PR_MESSAGE_CLASS ; meme principe que l'exemple
+' Microsoft de Conversation.GetTable, qui ajoute PR_STORE_ENTRYID). Comme
+' avant, seuls les dossiers de la boite du mail envoye sont retenus (v12.3 :
+' les lignes d'une autre boite sont ecartees par la colonne "boite", sans
+' demander leur dossier). Avant : un GetItemFromID par
+' ligne, jusqu'a 500 par mail envoye, quel que soit l'element (brouillon,
+' element d'une autre boite, mail en cours d'envoi), a chaque envoi et au
+' rattrapage du demarrage ; 84 ms par ouverture mesures le 09/12/2026.
+' Chaque dossier n'est resolu et controle (IsExcludedFolder) qu'une fois par
+' appel.
+' Table inutilisable (colonne "dossier" refusee, ou aucun dossier rendu) :
+' repli sur l'ancienne lecture element par element, plafonnee
+' (THREAD_LEGACY_ROWS lignes, THREAD_BUDGET_MS), avec une ligne au journal.
+' PUBLIC : reutilisable (ex. future commande "=" de QuickMove).
+'=============================================================================
+Public Function ThreadTargetFolder(ByVal mi As Object) As Object
+    Set ThreadTargetFolder = Nothing
+    On Error GoTo Done
+    EnsureInit
+
+    Dim conv As Object
+    Set conv = mi.GetConversation
+    If conv Is Nothing Then Exit Function   ' index de conversations indisponible
+
+    Dim selfEID As String
+    Dim home As Object             ' dossier actuel du mail (Elements envoyes)
+    selfEID = CStr(mi.EntryID)
+    Set home = mi.Parent
+
+    Dim found As Object
+    Dim info As String
+    Dim outcome As Long
+    Dim rowsSeen As Long
+    outcome = ThreadFolderByTable(conv, selfEID, home, found, info, rowsSeen)
+    If outcome = THREAD_TABLE_OK Then
+        ' Une ligne au journal par session, au premier fil qui a d'autres
+        ' lignes que le mail lui-meme (un fil d'un seul mail ne prouve rien).
+        If rowsSeen > 0 And Not mThreadTableLogged Then
+            mThreadTableLogged = True
+            modDebugLog.DInfo MOD_NAME, "Fil lu par la table, sans ouvrir les elements (" & info & ")"
+        End If
+        Set ThreadTargetFolder = found
+        Exit Function
+    End If
+
+    ' Table inutilisable : ancienne lecture, plafonnee.
+    If Not mThreadFallbackLogged Then
+        mThreadFallbackLogged = True
+        modDebugLog.DInfo MOD_NAME, "Fil : table inutilisable (" & info & _
+            ") -> lecture element par element, " & THREAD_LEGACY_ROWS & " lignes au plus"
+    Else
+        modDebugLog.DDebug MOD_NAME, "Fil : table inutilisable (" & info & ")"
+    End If
+    Set ThreadTargetFolder = ThreadFolderByItems(conv, selfEID, home)
+Done:
+End Function
+
+'-----------------------------------------------------------------------------
+' ThreadFolderByTable (v12.2) - coeur de ThreadTargetFolder : lit la table de
+' la conversation SANS ouvrir les elements.
+'   found : dossier de la ligne la plus recente parmi les mails ranges dans
+'           un dossier non exclu (Nothing si aucun).
+'   info  : resume pour le journal (lignes, dossiers, duree) ou motif du
+'           refus.
+'   rowsSeen : lignes du fil autres que le mail lui-meme.
+' Retour : THREAD_TABLE_OK (found fait foi, meme Nothing) ;
+'          THREAD_TABLE_REFUSED (table absente ou colonne "dossier" refusee) ;
+'          THREAD_TABLE_BLIND (des lignes, mais aucun dossier lisible ou
+'          resolu : la table ne sert a rien pour ce fil).
+' Les autres colonnes sont facultatives : dates refusees -> CreationTime puis
+' LastModificationTime (colonnes d'origine de la table) ; classe refusee ->
+' colonne d'origine MessageClass,
+' et si elle manque aussi toutes les lignes sont prises pour des mails. Les
+' dates des colonnes ajoutees sont en temps universel, celles d'origine en
+' heure locale : elles ne servent qu'a comparer les lignes entre elles (une
+' ligne sans date de reception ni d'envoi peut donc paraitre plus recente
+' d'une a deux heures).
+' v12.3 : home = dossier actuel du mail ; seules les lignes de SA boite
+' comptent. La table est d'abord lue en entier (tableaux), sans aucun autre
+' appel : la ligne du mail lui-meme donne l'identifiant de sa boite tel que
+' la table l'ecrit, et les lignes d'une autre boite sont ecartees avant de
+' demander leur dossier. Colonne "boite" refusee ou ligne du mail absente :
+' chaque dossier rendu est controle (SameMailbox) avant d'etre retenu.
+'-----------------------------------------------------------------------------
+Private Function ThreadFolderByTable(ByVal conv As Object, ByVal selfEID As String, _
+                                     ByVal home As Object, _
+                                     ByRef found As Object, ByRef info As String, _
+                                     ByRef rowsSeen As Long) As Long
+    ThreadFolderByTable = THREAD_TABLE_REFUSED
+    Set found = Nothing
+    info = ""
+    rowsSeen = 0
+    On Error Resume Next
+
+    Dim tbl As Object
+    Set tbl = Nothing
+    Set tbl = conv.GetTable
+    If tbl Is Nothing Then
+        info = "table absente"
+        Err.Clear
+        Exit Function
+    End If
+
+    ' Colonne indispensable : dossier de chaque ligne.
+    Err.Clear
+    tbl.Columns.Add PR_PARENT_EID
+    If Err.Number <> 0 Then
+        info = "colonne dossier refusee, err " & Err.Number
+        Err.Clear
+        Exit Function
+    End If
+
+    ' Colonnes facultatives.
+    Dim hasDeliv As Boolean, hasSubmit As Boolean, hasClass As Boolean
+    Dim hasStore As Boolean        ' v12.3 : boite de chaque ligne
+    tbl.Columns.Add PR_STORE_EID
+    hasStore = (Err.Number = 0)
+    Err.Clear
+    tbl.Columns.Add PR_DELIVERY_TIME
+    hasDeliv = (Err.Number = 0)
+    Err.Clear
+    tbl.Columns.Add PR_SUBMIT_TIME
+    hasSubmit = (Err.Number = 0)
+    Err.Clear
+    tbl.Columns.Add PR_MSG_CLASS
+    hasClass = (Err.Number = 0)
+    Err.Clear
+
+    Dim ns As Object
+    Set ns = Application.GetNamespace("MAPI")
+    Dim verdict As Object          ' cle dossier -> True (exclu ou introuvable) / False (classe)
+    Dim keep As Object             ' cle dossier -> dossier (non exclus seulement)
+    Set verdict = CreateObject("Scripting.Dictionary")
+    Set keep = CreateObject("Scripting.Dictionary")
+
+    Dim startMs As Double
+    startMs = modCommon.TickMs()
+    Dim homeStoreID As String
+    homeStoreID = ""
+    homeStoreID = CStr(home.StoreID)
+    Err.Clear
+
+    ' --- 1. Lecture de la table, sans aucun autre appel a Outlook (v12.3) ---
+    Dim rowParent() As String      ' dossier (hexadecimal)
+    Dim rowStore() As String       ' boite (hexadecimal, "" si illisible)
+    Dim rowTime() As Date
+    Dim rowIsMail() As Boolean
+    ReDim rowParent(1 To THREAD_MAX_ROWS)
+    ReDim rowStore(1 To THREAD_MAX_ROWS)
+    ReDim rowTime(1 To THREAD_MAX_ROWS)
+    ReDim rowIsMail(1 To THREAD_MAX_ROWS)
+    Dim ownStore As String         ' boite du mail, telle que la table l'ecrit
+    Dim guard As Long, seen As Long, readable As Long, resolved As Long
+    Dim i As Long, foreign As Long
+    Dim r As Object, f As Object
+    Dim eid As String, pHex As String, sHex As String, mc As String
+    Dim fKey As String, bestKey As String
+    Dim stopped As Boolean
+    Dim bestTime As Date
+
+    ownStore = ""
+    stopped = False
+    Do Until tbl.EndOfTable
+        guard = guard + 1
+        If guard > THREAD_MAX_ROWS Then
+            stopped = True
+            Exit Do
+        End If
+        If (guard Mod 25) = 0 Then
+            If modCommon.ElapsedMs(startMs) > THREAD_BUDGET_MS Then
+                stopped = True
+                Exit Do
+            End If
+        End If
+
+        Set r = Nothing
+        Set r = tbl.GetNextRow
+        If r Is Nothing Then Exit Do
+
+        eid = ""
+        eid = CStr(r.Item("EntryID"))
+        If Len(eid) > 0 Then
+            sHex = ""
+            If hasStore Then sHex = CStr(r.BinaryToString(PR_STORE_EID))
+            If StrComp(eid, selfEID, vbBinaryCompare) = 0 Then
+                ownStore = sHex
+            Else
+                seen = seen + 1
+                pHex = ""
+                pHex = CStr(r.BinaryToString(PR_PARENT_EID))
+                rowParent(seen) = pHex
+                rowStore(seen) = sHex
+                ' Classe de la ligne : colonne ajoutee, sinon colonne
+                ' d'origine de la table. Mail = IPM.Note ou IPM.Note.xxx.
+                rowIsMail(seen) = True
+                mc = ""
+                If hasClass Then mc = CStr(r.Item(PR_MSG_CLASS))
+                If Len(mc) = 0 Then mc = CStr(r.Item("MessageClass"))
+                If Len(mc) > 0 Then
+                    mc = UCase$(mc)
+                    rowIsMail(seen) = (mc = "IPM.NOTE" Or Left$(mc, 9) = "IPM.NOTE.")
+                End If
+                If Len(pHex) > 0 Then rowTime(seen) = ThreadRowDate(r, hasDeliv, hasSubmit)
+            End If
+        End If
+        Err.Clear
+    Loop
+    Err.Clear
+    rowsSeen = seen
+    ' Ligne du mail absente (index de conversation en retard) : la boite n'est
+    ' connue que si une ligne porte l'identifiant tel qu'Outlook l'ecrit.
+    ' Sinon aucune ligne n'est ecartee ici : chaque dossier est controle plus
+    ' bas (SameMailbox).
+    If Len(ownStore) = 0 Then
+        For i = 1 To seen
+            If StrComp(rowStore(i), homeStoreID, vbTextCompare) = 0 Then
+                ownStore = homeStoreID
+                Exit For
+            End If
+        Next i
+    End If
+
+    ' --- 2. Dossiers des lignes de la meme boite que le mail ---
+    Dim own As Long                ' lignes de la boite du mail
+    Dim skipRow As Boolean
+    bestKey = ""
+    bestTime = 0
+    For i = 1 To seen
+        skipRow = False
+        If Len(rowStore(i)) > 0 And Len(ownStore) > 0 Then
+            If StrComp(rowStore(i), ownStore, vbTextCompare) <> 0 Then skipRow = True
+        End If
+        If skipRow Then
+            foreign = foreign + 1
+        Else
+            own = own + 1
+            If Len(rowParent(i)) > 0 Then
+                readable = readable + 1
+                fKey = rowParent(i)
+                If Not verdict.Exists(fKey) Then
+                    ' Dossier pas encore vu dans ce fil : resolu une fois,
+                    ' dans la boite du mail envoye.
+                    Set f = Nothing
+                    Set f = ns.GetFolderFromID(fKey, homeStoreID)
+                    Err.Clear
+                    If f Is Nothing Then
+                        verdict.Add fKey, True
+                    ElseIf Not SameMailbox(f, home) Then
+                        verdict.Add fKey, True         ' v12.3 : jamais une autre boite
+                    Else
+                        resolved = resolved + 1
+                        If IsExcludedFolder(f) Then
+                            verdict.Add fKey, True
+                        Else
+                            verdict.Add fKey, False
+                            keep.Add fKey, f
+                        End If
+                    End If
+                End If
+                If rowIsMail(i) Then
+                    If verdict.Item(fKey) = False Then
+                        If Len(bestKey) = 0 Or rowTime(i) > bestTime Then
+                            bestTime = rowTime(i)
+                            bestKey = fKey
+                        End If
+                    End If
+                End If
+            End If
+        End If
+        Err.Clear
+    Next i
+    Err.Clear
+
+    ' Aucun dossier lisible parmi les lignes de la boite du mail : la table ne
+    ' sert a rien pour ce fil. (Un fil qui n'a que des lignes d'une autre
+    ' boite n'est pas illisible : il n'a simplement aucun dossier a proposer.)
+    If own > 0 And (readable = 0 Or resolved = 0) Then
+        ThreadFolderByTable = THREAD_TABLE_BLIND
+        If readable = 0 Then
+            info = own & " ligne(s), aucun dossier lisible"
+        Else
+            info = own & " ligne(s), aucun dossier resolu"
+        End If
+        Exit Function
+    End If
+
+    ThreadFolderByTable = THREAD_TABLE_OK
+    If Len(bestKey) > 0 Then Set found = keep.Item(bestKey)
+    info = seen & " ligne(s), " & verdict.count & " dossier(s), " & _
+        CLng(modCommon.ElapsedMs(startMs)) & " ms"
+    If foreign > 0 Then info = info & ", " & foreign & " ligne(s) d'une autre boite ecartee(s)"
+    If stopped Then info = info & ", lecture arretee au plafond"
+    Err.Clear
+End Function
+
+' Date d'une ligne de la table (v12.2) : reception, sinon envoi, sinon
+' creation, sinon derniere modification ; 0 si aucune n'est lisible.
+Private Function ThreadRowDate(ByVal r As Object, ByVal hasDeliv As Boolean, _
+                               ByVal hasSubmit As Boolean) As Date
+    On Error Resume Next
+    Dim d As Date
+    d = 0
+    If hasDeliv Then d = RowDateValue(r, PR_DELIVERY_TIME)
+    If d = 0 And hasSubmit Then d = RowDateValue(r, PR_SUBMIT_TIME)
+    If d = 0 Then d = RowDateValue(r, "CreationTime")
+    If d = 0 Then d = RowDateValue(r, "LastModificationTime")
+    ThreadRowDate = d
+    Err.Clear
+End Function
+
+' Valeur de date d'une colonne (v12.2) : 0 si vide, illisible ou "aucune
+' date" d'Outlook (01/01/4501).
+Private Function RowDateValue(ByVal r As Object, ByVal colName As String) As Date
+    On Error Resume Next
+    RowDateValue = 0
+    Dim v As Variant
+    v = Empty
+    v = r.Item(colName)
+    If IsDate(v) Then
+        If Year(CDate(v)) < 4500 Then RowDateValue = CDate(v)
+    End If
+    Err.Clear
+End Function
+
+'-----------------------------------------------------------------------------
+' ThreadFolderByItems (v12.2) - REPLI de ThreadTargetFolder quand la table
+' est inutilisable : lecture d'avant v12.2 (un GetItemFromID par ligne),
+' PLAFONNEE a THREAD_LEGACY_ROWS lignes et THREAD_BUDGET_MS.
+'-----------------------------------------------------------------------------
+Private Function ThreadFolderByItems(ByVal conv As Object, ByVal selfEID As String, _
+                                     ByVal home As Object) As Object
+    Set ThreadFolderByItems = Nothing
+    On Error GoTo Done
+
+    Dim tbl As Object
+    Set tbl = conv.GetTable
+    If tbl Is Nothing Then Exit Function
+
+    ' v12.3 : lignes d'une autre boite ecartees sans ouvrir l'element, quand
+    ' la table accepte la colonne "boite".
+    Dim hasStore As Boolean
+    Dim homeStoreID As String
+    Dim sHex As String
+    On Error Resume Next
+    Err.Clear
+    tbl.Columns.Add PR_STORE_EID
+    hasStore = (Err.Number = 0)
+    homeStoreID = ""
+    homeStoreID = CStr(home.StoreID)
+    Err.Clear
+    On Error GoTo Done
+
+    Dim ns As Object
+    Set ns = Application.GetNamespace("MAPI")
+    Dim startMs As Double
+    startMs = modCommon.TickMs()
+
+    Dim bestFolder As Object
+    Dim bestTime As Date
+    Dim guard As Long
+    Dim r As Object
+    Dim eid As String
+    Dim itm As Object
+    Dim pf As Object
+    Dim rt As Date
+
+    Set bestFolder = Nothing
+    bestTime = 0
+    guard = 0
+
+    On Error Resume Next   ' un item capricieux ne tue pas le balayage du fil
+    Do Until tbl.EndOfTable
+        guard = guard + 1
+        If guard > THREAD_LEGACY_ROWS Then Exit Do
+        If modCommon.ElapsedMs(startMs) > THREAD_BUDGET_MS Then Exit Do
+
+        Set r = Nothing
+        Set r = tbl.GetNextRow
+        If r Is Nothing Then Exit Do
+
+        eid = ""
+        eid = CStr(r.Item("EntryID"))
+        If Len(eid) > 0 Then
+            sHex = homeStoreID
+            If hasStore Then
+                sHex = ""
+                sHex = CStr(r.BinaryToString(PR_STORE_EID))
+                If Len(sHex) = 0 Then sHex = homeStoreID
+            End If
+            If StrComp(eid, selfEID, vbBinaryCompare) <> 0 And _
+               StrComp(sHex, homeStoreID, vbTextCompare) = 0 Then
+                Set itm = Nothing
+                Set itm = ns.GetItemFromID(eid, homeStoreID)
+                If Not itm Is Nothing Then
+                    If itm.Class = 43 Then          ' 43 = olMail
+                        Set pf = Nothing
+                        Set pf = itm.Parent
+                        If Not SameMailbox(pf, home) Then Set pf = Nothing   ' v12.3
+                        If Not pf Is Nothing Then
+                            If Not IsExcludedFolder(pf) Then
+                                ' v12 (Trou B) : ReceivedTime n'existe que pour
+                                ' les mails RECUS ; un mail ENVOYE classe dans
+                                ' le dossier (ex. une relance precedente) a un
+                                ' ReceivedTime vide (0) et n'etait JAMAIS retenu.
+                                ' Un fil compose uniquement de nos propres envois
+                                ' ne fournissait donc aucune cible -> pas de
+                                ' deplacement, pas de toast. On prend une date de
+                                ' repli : SentOn, puis CreationTime, puis
+                                ' LastModificationTime, garantissant > 0.
+                                rt = 0
+                                rt = itm.ReceivedTime
+                                If rt = 0 Then rt = itm.SentOn
+                                If rt = 0 Then rt = itm.CreationTime
+                                If rt = 0 Then rt = itm.LastModificationTime
+                                If rt > bestTime Then
+                                    bestTime = rt
+                                    Set bestFolder = pf
+                                End If
+                            End If
+                        End If
+                    End If
+                End If
+            End If
+        End If
+        Err.Clear
+    Loop
+    On Error GoTo Done
+
+    Set ThreadFolderByItems = bestFolder
+Done:
+End Function
+
+'=============================================================================
+' MoveAndNotify - v10 (extraction de la fin v9 de TryMoveSentItem)
+' Deplace le mail puis notifie (toast). Renvoie True si le Move a reussi ;
+' les notifications sont en best-effort.
+' v12.1 (F10-06 / F3-08) : deplacement par modQuickMove.MoveItemTo, qui garde
+' l'element renvoye par Move : la proposition de suivi differee retrouve le
+' mail sous son nouvel EntryID, et ce classement automatique devient le
+' "dernier classement" annulable (QuickMoveUndo) - sauf le rattrapage de
+' masse (suppressToast). Aucun toast si le deplacement a echoue.
+'=============================================================================
+Private Function MoveAndNotify(ByVal mi As Object, ByVal targetFolder As Object, _
+                               Optional ByVal suppressToast As Boolean = False) As Boolean
+    MoveAndNotify = False
+    On Error GoTo ErrH
+
+    Dim toastFolderName As String
+    Dim targetPath As String
+    Dim subj As String
+    toastFolderName = targetFolder.Name
+    targetPath = targetFolder.FolderPath
+    subj = ""
+    On Error Resume Next
+    subj = CStr(mi.subject)          ' lu AVANT le deplacement
+    On Error GoTo ErrH
+
+    ' v12.3 : dernier controle. Un mail envoye ne change jamais de boite tout
+    ' seul (deplacement d'une boite a l'autre : copie puis suppression, en
+    ' ligne pour une boite partagee).
+    If Not InMyMailbox(targetFolder) Then
+        mLeftInSent = True
+        modDebugLog.DInfo MOD_NAME, "Laisse dans les Elements envoyes (dossier d'une autre boite) : '" & _
+            modDebugLog.LogClip(subj) & "'"
+        Exit Function
+    End If
+
+    InFlightStep "deplacement vers " & targetPath
+    If Not modQuickMove.MoveItemTo(mi, targetFolder, Not suppressToast) Then
+        Exit Function                ' erreur deja au journal (MoveItemTo)
+    End If
+    MoveAndNotify = True
+    InFlightStep "deplacement fait, notification"
+
+    On Error Resume Next
+    ' Pack v3 (A4) : l'ecriture Explorer.StatusBar (propriete inexistante
+    ' dans Outlook, no-op silencieux) est retiree ; le toast fait foi.
+
+    ' Notification toast non bloquante (mshta externe, auto-fermee).
+    ' Supprimee pour le rattrapage de masse (un seul toast resume a la place).
+    If Not suppressToast Then modNotify.NotifyFiled toastFolderName
+
+    modDebugLog.DInfo MOD_NAME, "Range '" & modDebugLog.LogClip(subj) & "' -> " & targetPath
+    Exit Function
+ErrH:
+    modDebugLog.DError MOD_NAME, "MoveAndNotify error " & Err.Number & _
+        " - " & Err.Description
+End Function
+
+'=============================================================================
+' CatchUpRecentSent - v11 ; v12.2 : mail en cours note, plafonds
+' Rattrapage des courriels ENVOYES depuis un autre appareil (iOS) pendant
+' qu'Outlook etait ferme : la synchro differee n'emet aucun ItemAdd, donc
+' TryMoveSentItem n'a jamais ete appele sur ces messages. On balaie les
+' Elements envoyes des dernieres CATCHUP_HOURS et on range ceux dont le fil
+' est deja classe (post-it absent -> repli sur ThreadTargetFolder).
+'
+' Deux phases obligatoires : Item.Move sur Exchange est ASYNCHRONE et fait
+' muter la collection. On COLLECTE d'abord les EntryID (sans deplacer), puis
+' on resout + range par EntryID. Un seul toast resume (suppressToast sur
+' chaque Move) au lieu d'une rafale au demarrage.
+'
+' v12.2 (constat 2) - journal du 25/11 au 09/12/2026 : 9 demarrages
+' interrompus dans le creneau de ce rattrapage ; un mail non range est
+' repris a chaque demarrage pendant 48 h.
+'   - MAIL EN COURS NOTE : l'EntryID est ecrit dans le registre
+'     (Toolkit\SentCatchUp\InFlight) AVANT que le mail soit touche, efface
+'     apres (InFlightMark ; TryMoveSentItem fait de meme a chaque envoi).
+'     S'il y est encore au rattrapage suivant, Outlook s'est arrete pendant
+'     son traitement : le mail est mis de cote SKIP_DAYS jours
+'     (Toolkit\SentCatchUp\Skip), une ligne ERROR et un toast le disent, et
+'     le rattrapage continue sans lui. Une fermeture propre efface la
+'     marque (ThisOutlookSession v10.22), qui fait aussi cette mise de cote
+'     des le demarrage (SetAsideInterruptedMail).
+'   - PLAFONDS : CATCHUP_MAX_ITEMS mails (les plus recents) et
+'     CATCHUP_BUDGET_MS par rattrapage. Au-dela du plafond, les mails plus
+'     anciens ne sont pas examines (le journal le dit) ; arrete par la
+'     duree, le rattrapage reprend au demarrage suivant.
+'   - Un mail qui n'est plus dans les Elements envoyes au moment de son
+'     traitement (range entre-temps) est ignore.
+'=============================================================================
+Public Sub CatchUpRecentSent()
+    ' v12.2 : marque "mail en cours" a remettre en sortie. "" sauf si ce
+    ' rattrapage a demarre a l'interieur d'un TryMoveSentItem (un appel a
+    ' Outlook laisse passer les differes) : le mail de cet appel reste note.
+    Dim outerMark As String
+    Dim marksLive As Boolean
+    Dim setAside As Long
+    outerMark = ""
+    marksLive = False
+    setAside = 0
+    On Error GoTo ErrH
+    EnsureInit
+
+    ' v12.2 : mails mis de cote + mail en cours au dernier arret d'Outlook.
+    Dim skipList As Object
+    Set skipList = CatchUpLoadSkip()
+    setAside = CatchUpQuarantineInFlight(skipList)
+    outerMark = mInFlight
+    marksLive = True
+
+    ' v12.3 : rangement automatique en pause -> aucun mail n'est touche.
+    If SentFilingPaused() Then
+        modDebugLog.DInfo MOD_NAME, "CatchUpRecentSent : saute (rangement automatique en pause jusqu'au " & _
+            Format$(mPauseUntil, "dd/mm hh:nn") & ")"
+        CatchUpReportSetAside setAside
+        Exit Sub
+    End If
+
+    Dim ns As Object
+    Set ns = Application.GetNamespace("MAPI")
+    Dim sentFld As Object
+    Set sentFld = ns.GetDefaultFolder(olFolderSentMail)
+    If sentFld Is Nothing Then
+        CatchUpReportSetAside setAside
+        Exit Sub
+    End If
+    Dim sentFolderEid As String
+    sentFolderEid = ""
+    On Error Resume Next
+    sentFolderEid = CStr(sentFld.entryID)
+    On Error GoTo ErrH
+
+    Dim itms As Object
+    Set itms = sentFld.items
+    itms.Sort "[SentOn]", True            ' du plus recent au plus ancien
+
+    Dim cutoff As Date
+    cutoff = Now - (CATCHUP_HOURS / 24#)
+
+    ' --- Phase 1 : collecter les EntryID dans la fenetre (PAS de Move ici) ---
+    Dim eids As Collection
+    Set eids = New Collection
+    Dim itm As Object
+    Set itm = itms.GetFirst
+    Dim guard As Long
+    Dim skipped As Long
+    Dim capped As Boolean
+    Dim oneEid As String
+    guard = 0
+    skipped = 0
+    capped = False
+    Do While Not itm Is Nothing
+        guard = guard + 1
+        If guard > 3000 Then Exit Do      ' garde-fou volume
+        If TypeOf itm Is Outlook.MailItem Then
+            Dim so As Date
+            so = 0
+            On Error Resume Next
+            so = itm.SentOn
+            On Error GoTo ErrH
+            If so < cutoff Then Exit Do    ' tries par date : plus rien apres
+            oneEid = CStr(itm.entryID)
+            If skipList.Exists(oneEid) Then
+                skipped = skipped + 1      ' v12.2 : mis de cote, pas repris
+            ElseIf eids.count >= CATCHUP_MAX_ITEMS Then
+                capped = True              ' v12.2 : plafond, le reste attendra
+                Exit Do
+            Else
+                eids.Add oneEid
+            End If
+        End If
+        Set itm = itms.GetNext
+    Loop
+
+    If eids.count = 0 Then
+        If skipped > 0 Then
+            modDebugLog.DInfo MOD_NAME, "CatchUpRecentSent : aucun candidat, " & skipped & " mis de cote"
+        End If
+        CatchUpReportSetAside setAside
+        Exit Sub
+    End If
+
+    ' --- Phase 2 : ranger ceux dont le fil est deja classe (sans toast/mail) ---
+    Dim filed As Long
+    Dim handled As Long
+    Dim outOfTime As Boolean
+    Dim startMs As Double
+    filed = 0
+    handled = 0
+    outOfTime = False
+    startMs = modCommon.TickMs()
+    Dim e As Variant
+    For Each e In eids
+        If modCommon.ElapsedMs(startMs) > CATCHUP_BUDGET_MS Then
+            outOfTime = True               ' v12.2 : duree maximale atteinte
+            Exit For
+        End If
+        ' v12.2 : mail note AVANT d'etre touche (GetItemFromID compris).
+        InFlightMark CStr(e)
+        Dim m As Object
+        Set m = Nothing
+        On Error Resume Next
+        Set m = ns.GetItemFromID(CStr(e))
+        On Error GoTo ErrH
+        If Not m Is Nothing Then
+            If StillInFolder(ns, m, sentFolderEid) Then
+                handled = handled + 1
+                If TryMoveSentItem(m, True) Then filed = filed + 1
+            End If
+        End If
+        InFlightMark outerMark
+    Next e
+    InFlightMark outerMark
+
+    Dim tail As String
+    tail = ""
+    If skipped > 0 Then tail = tail & ", " & skipped & " mis de cote"
+    If capped Then tail = tail & ", plafond de " & CATCHUP_MAX_ITEMS & " atteint"
+    If outOfTime Then
+        tail = tail & ", arrete apres " & (CATCHUP_BUDGET_MS \ 1000) & " s (" & handled & " traite(s))"
+    End If
+
+    If filed > 0 Then
+        modNotify.Notify T("Rattrapage : ", "Catch-up: ") & filed & _
+            T(" courriel(s) envoy~e(s) rang~e(s).", " sent mail(s) filed.")
+        modDebugLog.DInfo MOD_NAME, "CatchUpRecentSent : " & filed & _
+            " range(s) sur " & eids.count & " candidat(s)" & tail
+    Else
+        modDebugLog.DInfo MOD_NAME, "CatchUpRecentSent : 0 range sur " & _
+            eids.count & " candidat(s)" & tail
+    End If
+    CatchUpReportSetAside setAside
+    Exit Sub
+ErrH:
+    modDebugLog.DError MOD_NAME, "CatchUpRecentSent error " & Err.Number & _
+        " - " & Err.Description
+    ' Une erreur interceptee n'est pas un arret d'Outlook : marque retiree
+    ' (sauf erreur survenue avant la lecture de la marque du dernier arret).
+    If marksLive Then InFlightMark outerMark
+    CatchUpReportSetAside setAside
+End Sub
+
+'-----------------------------------------------------------------------------
+' Mail en cours de traitement et mails mis de cote (v12.2, constat 2).
+'-----------------------------------------------------------------------------
+
+' InFlightMark : note dans le registre l'EntryID du mail envoye en cours de
+' traitement (rattrapage ou TryMoveSentItem) ; "" efface la marque. Tant
+' qu'Outlook tourne, la valeur est aussi dans mInFlight (remise en place par
+' TryMoveSentItem en sortie).
+Private Sub InFlightMark(ByVal oneEid As String)
+    On Error Resume Next
+    ' v12.3 : objet et etape effaces avec la marque, ou quand le mail change.
+    If Len(oneEid) = 0 Or StrComp(oneEid, mInFlight, vbTextCompare) <> 0 Then
+        mInFlightSubject = ""
+        SaveSetting REG_APP, REG_CATCHUP, "InFlightInfo", ""
+    End If
+    mInFlight = oneEid
+    ' Chaine vide = pas de mail en cours (une ecriture, jamais d'erreur).
+    SaveSetting REG_APP, REG_CATCHUP, "InFlight", oneEid
+    Err.Clear
+End Sub
+
+' InFlightStep (v12.3) : objet (abrege) et etape du mail en cours, ecrits dans
+' le registre a cote de la marque. Lus seulement apres un arret d'Outlook
+' (CatchUpQuarantineInFlight). Sans marque en cours : rien.
+Private Sub InFlightStep(ByVal stepName As String, Optional ByVal subj As String = "")
+    On Error Resume Next
+    If Len(mInFlight) = 0 Then Exit Sub
+    If Len(subj) > 0 Then mInFlightSubject = subj
+    SaveSetting REG_APP, REG_CATCHUP, "InFlightInfo", Replace(mInFlightSubject, "|", "/") & "|" & stepName
+    Err.Clear
+End Sub
+
+' Objet abrege d'un mail (meme coupe que le reste du journal), "" si illisible.
+Private Function ShortSubject(ByVal mi As Object) As String
+    On Error Resume Next
+    ShortSubject = ""
+    ShortSubject = modDebugLog.LogClip(CStr(mi.subject))
+    Err.Clear
+End Function
+
+'=============================================================================
+' FilingBegin / FilingEnd (v12.3) - encadrent le classement automatique d'un
+' mail envoye (ThisOutlookSession v10.23) : le mail est note "en cours" AVANT
+' tout acces, et le reste pendant le classement par code. FilingBegin renvoie
+' la marque precedente, a rendre a FilingEnd.
+'=============================================================================
+Public Function FilingBegin(ByVal oneEid As String) As String
+    FilingBegin = mInFlight
+    If Len(oneEid) = 0 Then Exit Function
+    InFlightMark oneEid
+    InFlightStep "avant ouverture du mail"
+End Function
+
+Public Sub FilingEnd(ByVal outerMark As String)
+    InFlightMark outerMark
+End Sub
+
+' Etape suivante du classement en cours (v12.3), pour le journal d'apres-arret.
+Public Sub FilingStep(ByVal stepName As String)
+    InFlightStep stepName
+End Sub
+
+'=============================================================================
+' PAUSE DU RANGEMENT AUTOMATIQUE (v12.3)
+'   SentFilingPaused : True pendant PAUSE_HOURS heures apres un demarrage qui
+'                      a trouve un mail "en cours" (Outlook s'est arrete
+'                      pendant un rangement). Les mails envoyes restent dans
+'                      les Elements envoyes ; rien d'autre n'est coupe.
+'   ResumeSentFiling : commande (Alt+F8), fin immediate de la pause.
+' Une fin de pause absurde (horloge du PC changee) est ignoree.
+'=============================================================================
+Public Function SentFilingPaused() As Boolean
+    On Error Resume Next
+    SentFilingPaused = False
+    If Not mPauseLoaded Then PauseLoad
+    If mPauseUntil = 0 Then Exit Function
+    If Now < mPauseUntil And mPauseUntil <= DateAdd("h", 2 * PAUSE_HOURS, Now) Then
+        SentFilingPaused = True
+        Exit Function
+    End If
+    PauseSet 0
+    modDebugLog.DInfo MOD_NAME, "Rangement automatique des envoyes : fin de la pause"
+    Err.Clear
+End Function
+
+Public Sub ResumeSentFiling()
+    On Error Resume Next
+    If Not SentFilingPaused() Then
+        modUi.Toast T("Le rangement automatique des envoy~es n'est pas en pause.", _
+                      "Automatic filing of sent mail is not paused."), uiInfo
+        Exit Sub
+    End If
+    PauseSet 0
+    modDebugLog.DInfo MOD_NAME, "Rangement automatique des envoyes repris a la main (ResumeSentFiling)"
+    modUi.Toast T("Rangement automatique des envoy~es repris.", _
+                  "Automatic filing of sent mail resumed."), uiSuccess
+End Sub
+
+Private Sub PauseSet(ByVal untilTime As Date)
+    On Error Resume Next
+    mPauseLoaded = True
+    mPauseUntil = untilTime
+    If untilTime = 0 Then
+        SaveSetting REG_APP, REG_CATCHUP, "PausedUntil", ""
+    Else
+        SaveSetting REG_APP, REG_CATCHUP, "PausedUntil", Format$(untilTime, "yyyy-mm-dd hh:nn:ss")
+    End If
+    Err.Clear
+End Sub
+
+' Lit la fin de pause (une fois par session). Date recomposee champ par champ :
+' aucune dependance au format regional.
+Private Sub PauseLoad()
+    On Error Resume Next
+    mPauseLoaded = True
+    mPauseUntil = 0
+    Dim s As String
+    s = ""
+    s = GetSetting(REG_APP, REG_CATCHUP, "PausedUntil", "")
+    If Len(s) <> 19 Then Exit Sub
+    mPauseUntil = DateSerial(Val(Left$(s, 4)), Val(Mid$(s, 6, 2)), Val(Mid$(s, 9, 2))) + _
+                  TimeSerial(Val(Mid$(s, 12, 2)), Val(Mid$(s, 15, 2)), Val(Mid$(s, 18, 2)))
+    Err.Clear
+End Sub
+
+' Mails mis de cote : Dictionary EntryID -> "aaaammjj" (jour de la mise de
+' cote). Les entrees de plus de SKIP_DAYS jours sont oubliees, et le registre
+' reecrit quand il y en avait.
+Private Function CatchUpLoadSkip() As Object
+    Dim d As Object
+    Set d = CreateObject("Scripting.Dictionary")
+    d.CompareMode = 1
+    Set CatchUpLoadSkip = d
+    On Error Resume Next
+
+    Dim raw As String
+    raw = GetSetting(REG_APP, REG_CATCHUP, "Skip", "")
+    If Len(raw) = 0 Then Exit Function
+
+    Dim parts() As String
+    Dim i As Long, p As Long
+    Dim stamp As String, oneEid As String, oldest As String
+    Dim dropped As Boolean
+    oldest = Format$(Date - SKIP_DAYS, "yyyymmdd")
+    dropped = False
+    parts = Split(raw, ";")
+    For i = LBound(parts) To UBound(parts)
+        p = InStr(parts(i), "|")
+        If p > 1 Then
+            stamp = Left$(parts(i), p - 1)
+            oneEid = Mid$(parts(i), p + 1)
+            If Len(oneEid) > 0 And stamp >= oldest Then
+                If Not d.Exists(oneEid) Then d.Add oneEid, stamp
+            Else
+                dropped = True
+            End If
+        End If
+    Next i
+    If dropped Then CatchUpSaveSkip d
+    Err.Clear
+End Function
+
+' Ecrit la liste des mails mis de cote (les SKIP_MAX plus recents).
+Private Sub CatchUpSaveSkip(ByVal d As Object)
+    On Error Resume Next
+    Dim k As Variant
+    Dim s As String
+    Dim n As Long, firstKept As Long
+    firstKept = d.count - SKIP_MAX + 1
+    s = ""
+    n = 0
+    For Each k In d.Keys
+        n = n + 1
+        If n >= firstKept Then
+            If Len(s) > 0 Then s = s & ";"
+            s = s & CStr(d.Item(k)) & "|" & CStr(k)
+        End If
+    Next k
+    SaveSetting REG_APP, REG_CATCHUP, "Skip", s     ' chaine vide = aucun mail mis de cote
+    Err.Clear
+End Sub
+
+' Un mail encore note "en cours" au debut d'un rattrapage : Outlook s'est
+' arrete pendant son traitement. Il rejoint les mails mis de cote. Renvoie
+' le nombre de mails mis de cote par cet appel (0 ou 1).
+Private Function CatchUpQuarantineInFlight(ByVal skipList As Object) As Long
+    CatchUpQuarantineInFlight = 0
+    On Error Resume Next
+    Dim oneEid As String
+    oneEid = GetSetting(REG_APP, REG_CATCHUP, "InFlight", "")
+    If Len(oneEid) = 0 Then Exit Function
+    ' Marque posee par CETTE session (un TryMoveSentItem est en cours, le
+    ' rattrapage a demarre a l'interieur) : ce n'est pas un arret d'Outlook.
+    If Len(mInFlight) > 0 Then
+        If StrComp(oneEid, mInFlight, vbTextCompare) = 0 Then Exit Function
+    End If
+    ' v12.3 : objet et etape notes avec la marque.
+    Dim info As String, stepName As String
+    Dim p As Long
+    info = ""
+    info = GetSetting(REG_APP, REG_CATCHUP, "InFlightInfo", "")
+    p = InStr(info, "|")
+    mLastStopSubject = ""
+    stepName = "?"
+    If p > 0 Then
+        mLastStopSubject = Left$(info, p - 1)
+        stepName = Mid$(info, p + 1)
+    End If
+    InFlightMark ""
+    If Not skipList.Exists(oneEid) Then skipList.Add oneEid, Format$(Date, "yyyymmdd")
+    CatchUpSaveSkip skipList
+    CatchUpQuarantineInFlight = 1
+    ' v12.3 : rangement automatique en pause.
+    PauseSet DateAdd("h", PAUSE_HOURS, Now)
+    modDebugLog.DError MOD_NAME, "CatchUpRecentSent : Outlook s'est arrete pendant le traitement d'un mail envoye" & _
+        " -> mail mis de cote " & SKIP_DAYS & " jours (a ranger a la main) ; objet '" & mLastStopSubject & _
+        "', etape : " & stepName
+    modDebugLog.DError MOD_NAME, "Rangement automatique des envoyes en pause jusqu'au " & _
+        Format$(mPauseUntil, "dd/mm hh:nn") & " (ResumeSentFiling pour le reprendre)"
+    Err.Clear
+End Function
+
+'=============================================================================
+' SetAsideInterruptedMail (v12.2, constat 2) - appele au DEMARRAGE d'Outlook
+' (ThisOutlookSession v10.22), avant d'armer les taches : si un mail envoye
+' etait en cours de traitement quand la session precedente s'est arretee, il
+' est mis de cote tout de suite (ligne ERROR + toast), que le rattrapage des
+' envoyes tourne ou non a cette session. Sans cela, une session ou le
+' rattrapage est saute, puis fermee proprement, effacait la marque : le mail
+' etait repris au demarrage d'apres. Renvoie True si un mail a ete mis de
+' cote. Ne touche a aucun element d'Outlook (registre seulement).
+'=============================================================================
+Public Function SetAsideInterruptedMail() As Boolean
+    On Error Resume Next
+    SetAsideInterruptedMail = False
+    Dim skipList As Object
+    Set skipList = CatchUpLoadSkip()
+    If CatchUpQuarantineInFlight(skipList) > 0 Then
+        SetAsideInterruptedMail = True
+        CatchUpReportSetAside 1
+    End If
+    Err.Clear
+End Function
+
+' Toast "un mail a ete mis de cote" (rien si n = 0).
+Private Sub CatchUpReportSetAside(ByVal n As Long)
+    On Error Resume Next
+    If n <= 0 Then Exit Sub
+    ' v12.3 : le toast nomme le mail et annonce la pause. L'objet (donnee
+    ' reelle) reste hors de T() : le decodeur d'accents l'altererait.
+    Dim subjPart As String
+    subjPart = ""
+    If Len(mLastStopSubject) > 0 Then subjPart = " : " & mLastStopSubject
+    modUi.Toast T("Rangement automatique des envoy~es en pause (", _
+                  "Automatic filing of sent mail paused (") & PAUSE_HOURS & " h)." & vbLf & _
+                T("Outlook s'~etait arr~xt~e en rangeant un mail envoy~e", _
+                  "Outlook had stopped while filing a sent mail") & subjPart & "." & vbLf & _
+                T("Tes envois restent dans ~El~ements envoy~es.", _
+                  "Your sent mails stay in Sent Items.") & vbLf & _
+                T("Pour reprendre tout de suite : macro ResumeSentFiling (Alt+F8).", _
+                  "To resume now: macro ResumeSentFiling (Alt+F8)."), uiWarn, True
+    Err.Clear
+End Sub
+
+' Le mail est-il encore dans le dossier attendu ? En cas de doute (dossier
+' illisible), True : on traite comme avant v12.2.
+Private Function StillInFolder(ByVal ns As Object, ByVal m As Object, _
+                               ByVal folderEid As String) As Boolean
+    On Error Resume Next
+    StillInFolder = True
+    If Len(folderEid) = 0 Then Exit Function
+    Dim parentEid As String
+    parentEid = ""
+    parentEid = CStr(m.Parent.entryID)
+    If Len(parentEid) = 0 Then Exit Function
+    Dim same As Boolean
+    same = True
+    Err.Clear
+    same = ns.CompareEntryIDs(parentEid, folderEid)
+    If Err.Number = 0 Then StillInFolder = same
+    Err.Clear
+End Function
+
+'=============================================================================
+' ThreadFolderCheck (v12.2) - commande de CONTROLE, en lecture seule (Alt+F8).
+' Lit le fil du mail selectionne comme le fait ThreadTargetFolder et dit :
+' lecture par la table acceptee ou non, nombre de lignes et de dossiers,
+' duree, dossier qui serait retenu. Ne deplace et ne modifie RIEN, n'ouvre
+' aucun autre element que le mail selectionne.
+' Sert a confirmer sur le poste que la table de la conversation accepte les
+' colonnes ajoutees (non verifiable hors d'Outlook).
+'=============================================================================
+Public Sub ThreadFolderCheck()
+    On Error GoTo ErrH
+    EnsureInit
+
+    Dim title As String
+    title = T("Contr~ole du fil", "Thread check")
+
+    Dim itm As Object
+    Set itm = CheckSelectedMail()
+    If itm Is Nothing Then
+        modUi.Inform T("S~electionne d'abord un mail (un seul).", "Select one mail first."), _
+            title, vbExclamation
+        Exit Sub
+    End If
+
+    Dim conv As Object
+    Set conv = Nothing
+    On Error Resume Next
+    Set conv = itm.GetConversation
+    On Error GoTo ErrH
+    If conv Is Nothing Then
+        modUi.Inform T("Ce mail n'a pas de conversation lisible (bo~ite sans index de conversations).", _
+                       "No readable conversation for this mail (store without a conversation index)."), _
+            title, vbExclamation
+        Exit Sub
+    End If
+
+    Dim found As Object
+    Dim info As String
+    Dim outcome As Long
+    Dim rowsSeen As Long
+    Dim msg As String
+    ' Toutes les lignes du fil sont prises, celle du mail selectionne comprise
+    ' (pas d'identifiant a ecarter : "").
+    Dim home As Object
+    Set home = itm.Parent
+    outcome = ThreadFolderByTable(conv, "", home, found, info, rowsSeen)
+
+    If outcome = THREAD_TABLE_OK Then
+        msg = T("Lecture par la table : OK", "Table reading: OK") & " (" & info & ")." & vbCrLf & vbCrLf
+        If found Is Nothing Then
+            msg = msg & T("Aucun mail de ce fil n'est rang~e dans un dossier : rien ne serait d~eplac~e.", _
+                          "No mail of this thread is filed in a folder: nothing would be moved.")
+        Else
+            msg = msg & T("Dossier du fil : ", "Thread folder: ") & CStr(found.FolderPath)
+        End If
+    Else
+        msg = T("Lecture par la table : INUTILISABLE", "Table reading: NOT USABLE") & " (" & info & ")." & _
+            vbCrLf & vbCrLf & _
+            T("Le toolkit lirait ce fil ~el~ement par ~el~ement, ", "The toolkit would read this thread item by item, ") & _
+            THREAD_LEGACY_ROWS & T(" lignes au plus.", " rows at most.")
+    End If
+    msg = msg & vbCrLf & vbCrLf & T("Rien n'a ~et~e modifi~e.", "Nothing was changed.")
+
+    modDebugLog.DInfo MOD_NAME, "ThreadFolderCheck : resultat " & outcome & " (" & info & ")"
+    modUi.Inform msg, title, vbInformation
+    Exit Sub
+ErrH:
+    modDebugLog.DError MOD_NAME, "ThreadFolderCheck error " & Err.Number & " - " & Err.Description
+End Sub
+
+' Mail selectionne (un seul) dans la fenetre active, ou Nothing.
+Private Function CheckSelectedMail() As Object
+    Set CheckSelectedMail = Nothing
+    On Error Resume Next
+    Dim expl As Object
+    Dim sel As Object
+    Dim itm As Object
+    Set expl = Application.ActiveExplorer
+    If expl Is Nothing Then Exit Function
+    Set sel = expl.Selection
+    If sel Is Nothing Then Exit Function
+    If sel.count <> 1 Then Exit Function
+    Set itm = sel.Item(1)
+    If itm Is Nothing Then Exit Function
+    If TypeOf itm Is Outlook.MailItem Then Set CheckSelectedMail = itm
+    Err.Clear
+End Function
+
+'=============================================================================
+' IsExcludedFolder - v8 (pack v3 : par boite)
+' Renvoie True si le dossier est :
+'   - dans une boite illisible ou de dossiers publics
+'   - un dossier systeme (Inbox, Sent, Drafts, DeletedItems, Junk, Outbox,
+'     Calendar, Contacts) de SA boite
+'   - un descendant de Sent / Drafts / DeletedItems / Junk / Outbox de SA
+'     boite
+'
+' Cache par boite (gSysByStore : EntryID systeme ; gRootsByStore : racines
+' pour IsDescendantOf), construit a la premiere demande pour chaque boite
+' (SysIDsForStore). O(1) au lieu de 13 appels MAPI par invocation.
+'=============================================================================
+Public Function IsExcludedFolder(ByVal f As Object) As Boolean
+    IsExcludedFolder = True
+    On Error GoTo Bad
+    If f Is Nothing Then Exit Function
+
+    ' Pack v3 (C8) : exclusion PAR BOITE (dossiers systeme de la boite du
+    ' dossier teste) ; les dossiers publics restent exclus.
+    Dim sid As String
+    sid = CStr(f.StoreID)
+    If Len(sid) = 0 Then Exit Function
+
+    Dim sysIDs As Object
+    Set sysIDs = SysIDsForStore(sid, f)
+    If sysIDs Is Nothing Then Exit Function   ' boite illisible / publique : defensif
+
+    Dim fid As String
+    fid = f.entryID
+    If Len(fid) > 0 Then
+        If sysIDs.Exists(fid) Then Exit Function
+    End If
+
+    ' Descendance des racines systeme de CETTE boite.
+    Dim types() As String, i As Long
+    types = Split(DESC_TYPES, ",")
+    For i = LBound(types) To UBound(types)
+        If IsDescendantOf(f, RootForStore(sid, CLng(types(i)))) Then Exit Function
+    Next i
+
+    IsExcludedFolder = False
+    Exit Function
+Bad:
+    IsExcludedFolder = True
+End Function
+
+'=============================================================================
+' SysIDsForStore (pack v3) : Dictionary des EntryID systeme d'une boite
+' (calcule une fois par boite et par session). Nothing pour les dossiers
+' publics ou si la boite est illisible.
+'=============================================================================
+Private Function SysIDsForStore(ByVal sid As String, ByVal anyFolder As Object) As Object
+    On Error Resume Next
+    Set SysIDsForStore = Nothing
+    If gSysByStore Is Nothing Then
+        Set gSysByStore = CreateObject("Scripting.Dictionary")
+        gSysByStore.CompareMode = 0
+    End If
+    If gRootsByStore Is Nothing Then
+        Set gRootsByStore = CreateObject("Scripting.Dictionary")
+        gRootsByStore.CompareMode = 0
+    End If
+    If gSysByStore.Exists(sid) Then
+        Set SysIDsForStore = gSysByStore(sid)
+        Exit Function
+    End If
+
+    Dim st As Object
+    Set st = anyFolder.Store
+    If st Is Nothing Then Exit Function
+    Dim stType As Long
+    stType = -1
+    stType = st.ExchangeStoreType
+    If stType = 2 Then Exit Function          ' dossiers publics : jamais cible
+
+    Dim d As Object
+    Set d = CreateObject("Scripting.Dictionary")
+    d.CompareMode = 0
+    Dim types() As String, i As Long, fld As Object, eid As String, tp As Long
+    types = Split(SYS_TYPES, ",")
+    For i = LBound(types) To UBound(types)
+        tp = CLng(types(i))
+        Set fld = Nothing
+        Set fld = st.GetDefaultFolder(tp)
+        If Not fld Is Nothing Then
+            eid = ""
+            eid = fld.entryID
+            If Len(eid) > 0 Then
+                If Not d.Exists(eid) Then d.Add eid, True
+            End If
+            If InStr("," & DESC_TYPES & ",", "," & types(i) & ",") > 0 Then
+                gRootsByStore.Add sid & "|" & tp, fld
+            End If
+        End If
+    Next i
+    ' v12.3 : aucun dossier systeme lisible (archive .pst, boite dont l'acces
+    ' est refuse) : boite traitee comme illisible, donc exclue. Avant : table
+    ' vide, et sa boite de reception passait pour un dossier de classement.
+    If d.count = 0 Then
+        gSysByStore.Add sid, Nothing
+        modDebugLog.DDebug MOD_NAME, "SysCache boite sans dossier systeme lisible, exclue : " & st.DisplayName
+        Exit Function
+    End If
+    gSysByStore.Add sid, d
+    Set SysIDsForStore = d
+    modDebugLog.DDebug MOD_NAME, "SysCache boite (" & d.count & " EntryID systeme) : " & st.DisplayName
+End Function
+
+Private Function RootForStore(ByVal sid As String, ByVal folderType As Long) As Object
+    On Error Resume Next
+    Set RootForStore = Nothing
+    If gRootsByStore Is Nothing Then Exit Function
+    If gRootsByStore.Exists(sid & "|" & folderType) Then Set RootForStore = gRootsByStore(sid & "|" & folderType)
+End Function
+
+Private Function IsDescendantOf(ByVal child As Object, ByVal root As Object) As Boolean
+    IsDescendantOf = False
+    On Error GoTo Done
+    If child Is Nothing Or root Is Nothing Then Exit Function
+    Dim rootID As String
+    rootID = root.entryID
+    If Len(rootID) = 0 Then Exit Function
+    Dim f As Object
+    Set f = child
+    Do While Not f Is Nothing
+        If f.entryID = rootID Then
+            IsDescendantOf = True
+            Exit Function
+        End If
+        On Error Resume Next
+        Set f = f.parent
+        If Err.Number <> 0 Then Exit Do
+        On Error GoTo Done
+        If TypeOf f Is Outlook.folder Then
+        Else
+            Exit Do
+        End If
+    Loop
+Done:
+End Function

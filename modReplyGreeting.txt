@@ -1,0 +1,622 @@
+Option Explicit
+
+'=============================================================================
+' modReplyGreeting v1.4  (2026-12-23)
+' v1.4 (2026-12-23) :
+'   (a) DOUBLE "BONJOUR" : "deja salue aujourd'hui dans ce fil" ne regardait
+'       que les Elements envoyes, or mes reponses en sont rangees dans la
+'       seconde (modReplyInPlace) : le second mail de la journee saluait
+'       donc de nouveau. Les reponses deja rangees aujourd'hui comptent
+'       maintenant aussi (modReplyInPlace.FiledTodayInThread, v12.3).
+'   (b) PRENOMS SANS ACCENT : un prenom tire de l'adresse (frederic.x@) est
+'       repris avec ses accents dans le nom affiche du destinataire, sinon
+'       dans une petite liste de prenoms francais. Avant : "Bonjour
+'       Frederic,", "Bonjour Benoit,". Les prenoms qui s'ecrivent aussi sans
+'       accent dans d'autres langues (Andre, Stephanie, Beatrice...) ne sont
+'       corriges que pour une adresse en .fr.
+'   (c) REPONSE VERROUILLEE (erreur 4605, le brouillon n'est pas encore
+'       modifiable) : second et dernier essai 2 secondes plus tard.
+'   (d) Reponse a soi-meme : toutes mes adresses comptent (boites
+'       comprises), et non plus la seule adresse du compte principal.
+' v1.3 (2026-11-16) : audit 11/2026 - F5-16 : plus de second "Bonjour" sur
+'   les relances. Un brouillon de relance du suivi des mails (UserProperty
+'   FollowupConvID, posee par le classeur avant l'affichage) n'est plus
+'   candidat ; et, pour tout brouillon, rien n'est insere quand le texte
+'   commence deja par le mot de salutation (avant : seul "Bonjour Prenom,"
+'   exact etait reconnu, et une relance qui ouvrait par "Bonjour," recevait
+'   "Bonjour Prenom," + "Bonjour a tous," au-dessus).
+' v1.2 (2026-10-29) : REPONDRE A TOUS. Avec plusieurs personnes dans le
+'   champ A, deux lignes sont inserees : "Bonjour Prenom," (premier
+'   destinataire A qui n'est pas soi, en pratique l'expediteur du mail
+'   d'origine) puis "Bonjour a tous," ; on supprime celle qui ne sert pas.
+'   Prenom introuvable : "Bonjour a tous," seul. Deja salue aujourd'hui
+'   dans le fil : "Prenom," et "A tous,". Cle GreetingReplyAll (defaut 1,
+'   0 = comportement v1.1 : reponses a plusieurs exclues).
+' v1.1 (2026-09-24) : filtre [SentOn] au FORMAT DU POSTE (pack v4). La date
+'   ecrite en dur m/d/yyyy etait relue jour/mois sur un poste francais :
+'   "deja salue aujourd'hui" cherche sur une autre date les jours <= 12.
+'
+' Purpose (EN): when a Reply draft has ONE recipient in the To field (v1.2:
+'   or several, see above),
+'   inserts a greeting line at the top of the body with the recipient's FIRST
+'   NAME, extracted from the SMTP address (firstname.lastname@domain). If a
+'   mail of the SAME thread was already sent TODAY containing the greeting
+'   word, only "FirstName," is inserted (no repeated greeting within a day).
+'
+' Insere automatiquement "Bonjour Prenom," en tete des reponses quand le
+' champ A ne contient qu'UNE personne. Le prenom est la partie situee avant
+' le premier point de l'adresse SMTP (prenom.nom@domaine). Si un mail du
+' MEME fil a deja ete envoye AUJOURD'HUI avec le mot de salutation, seul
+' "Prenom," est insere (pas de double Bonjour dans la journee).
+'
+' DECLENCHEMENT : relaye par clsAppEvents (NewInspector + InlineResponse),
+' comme modReplyInPlace. L'insertion reelle est DIFFEREE de ~1 s via
+' modDefer (cle "ReplyGreeting") : au moment de l'evenement, l'editeur
+' Word du brouillon (signature comprise) n'est pas encore pret.
+'
+' PERIMETRE / EXCLUSIONS :
+'   - Reponses uniquement. Un transfert (Forward) s'ouvre avec 0
+'     destinataire -> exclu naturellement par la regle "exactement 1 A".
+'   - Reponse a tous avec plusieurs A -> deux lignes (v1.2), ou exclue si
+'     GreetingReplyAll=0. Les CC sont ignores.
+'   - Adresse sans forme prenom.nom (contact@, noreply@, j.dupont@,
+'     token avec chiffres) -> aucune insertion (trace DEBUG).
+'   - Reponse a soi-meme -> exclue.
+'   - Anti double insertion : si le prenom figure deja en tete du corps
+'     (inline puis pop-out, double evenement), on ne reinsere pas.
+'
+' CONFIG (config.ini) :
+'   GreetingEnabled = 1|0  (defaut 1)
+'   GreetingWord    = mot de salutation. Vide = suit la langue de
+'                     l'interface (Bonjour si FR, Hello si EN).
+'   GreetingReplyAll = 1|0 (defaut 1) : salutation sur Repondre a tous.
+'
+' NB : l'insertion marque le brouillon comme modifie ; fermer une reponse
+' sans l'envoyer declenchera la question "Enregistrer ?" d'Outlook.
+'=============================================================================
+
+Private Const MOD_NAME As String = "ReplyGreet"
+Private Const MOD_VERSION As String = "v1.4 - 2026-12-23"
+
+' v1.3 (F5-16) : propriete posee sur les brouillons de relance du suivi des
+' mails (classeur Suivi des mails, modMailTracker) ; nom fixe, jamais traduit.
+Private Const FOLLOWUP_PROP As String = "FollowupConvID"
+
+' v1.4 (c) : suffixe de la source au second essai (editeur verrouille).
+Private Const RETRY_TAG As String = "|2"
+Private Const ERR_LOCKED As Long = 4605
+Private Const RETRY_SEC As Long = 2
+
+' v1.4 (b) : prenoms francais, sans accent -> avec. Un chiffre par lettre
+' accentuee (aucun prenom n'en contient, et la source reste en ASCII) :
+' 1 = e aigu, 2 = e grave, 4 = e trema, 5 = i circonflexe, 6 = i trema,
+' 7 = o circonflexe, 8 = c cedille (LookupName). FN_ALWAYS : graphies propres
+' au francais. FN_FR_ONLY : prenoms qui existent aussi sans accent ailleurs,
+' corriges seulement pour une adresse en .fr. Majuscule accentuee : jamais
+' ajoutee (Elodie, Etienne : les deux graphies s'emploient).
+Private Const FN_ALWAYS1 As String = "|agnes=Agn2s|amelie=Am1lie|anael=Ana4l|anais=Ana6s|" & _
+    "aurelie=Aur1lie|aurelien=Aur1lien|benedicte=B1n1dicte|benoit=Beno5t|berangere=B1rang2re|" & _
+    "berengere=B1reng2re|berenice=B1r1nice|cecile=C1cile|clemence=Cl1mence|clementine=Cl1mentine|" & _
+    "dorothee=Doroth1e|eleonore=El1onore|francois=Fran8ois|francoise=Fran8oise|frederic=Fr1d1ric|" & _
+    "frederique=Fr1d1rique|gael=Ga4l|gaelle=Ga4lle|gaetan=Ga4tan|genevieve=Genevi2ve|"
+Private Const FN_ALWAYS2 As String = "|gregoire=Gr1goire|gwenael=Gwena4l|gwenaelle=Gwena4lle|helene=H1l2ne|" & _
+    "heloise=H1lo6se|herve=Herv1|jeremie=J1r1mie|jerome=J1r7me|loic=Lo6c|mael=Ma4l|maelle=Ma4lle|" & _
+    "marylene=Maryl2ne|mederic=M1d1ric|noemie=No1mie|oceane=Oc1ane|ophelie=Oph1lie|sebastien=S1bastien|" & _
+    "segolene=S1gol2ne|severine=S1verine|solene=Sol2ne|therese=Th1r2se|timothee=Timoth1e|" & _
+    "veronique=V1ronique|"
+Private Const FN_FR_ONLY As String = "|adele=Ad2le|andre=Andr1|angele=Ang2le|angelique=Ang1lique|" & _
+    "beatrice=B1atrice|cedric=C1dric|celine=C1line|chloe=Chlo1|clement=Cl1ment|felix=F1lix|" & _
+    "geraldine=G1raldine|gerard=G1rard|gregory=Gr1gory|jeremy=J1r1my|joel=Jo4l|joelle=Jo4lle|" & _
+    "josephine=Jos1phine|lea=L1a|leo=L1o|leon=L1on|melanie=M1lanie|noe=No1|noel=No4l|" & _
+    "raphael=Rapha4l|raphaelle=Rapha4lle|regis=R1gis|remi=R1mi|remy=R1my|rene=Ren1|renee=Ren1e|" & _
+    "stephane=St1phane|stephanie=St1phanie|theo=Th1o|valerie=Val1rie|yael=Ya4l|zoe=Zo1|"
+
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+'=============================================================================
+' OnNewInspector / OnInlineResponse - relais depuis clsAppEvents.
+' Valident le brouillon puis arment l'insertion differee (~1 s).
+'=============================================================================
+Public Sub OnNewInspector(ByVal Inspector As Object)
+    On Error GoTo ErrH
+    If Inspector Is Nothing Then Exit Sub
+    If Not modConfig.CfgB("GreetingEnabled", True) Then Exit Sub
+    If Not IsReplyCandidate(Inspector.CurrentItem) Then Exit Sub
+    modDefer.Arm "ReplyGreeting", 1, "insp"
+    Exit Sub
+ErrH:
+    modDebugLog.DError MOD_NAME, "OnNewInspector error " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+Public Sub OnInlineResponse(ByVal Item As Object)
+    On Error GoTo ErrH
+    If Item Is Nothing Then Exit Sub
+    If Not modConfig.CfgB("GreetingEnabled", True) Then Exit Sub
+    If Not IsReplyCandidate(Item) Then Exit Sub
+    modDefer.Arm "ReplyGreeting", 1, "inline"
+    Exit Sub
+ErrH:
+    modDebugLog.DError MOD_NAME, "OnInlineResponse error " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+'=============================================================================
+' InsertGreetingDeferred - cible modDefer (cle "ReplyGreeting").
+' source = "insp" (fenetre) ou "inline" (volet de lecture). Le brouillon
+' est re-resolu au moment de l'echeance (pas de reference stockee : plus
+' sur vis-a-vis des resets d'etat VBE).
+'=============================================================================
+Public Sub InsertGreetingDeferred(ByVal source As String)
+    On Error GoTo ErrH
+    ' v1.4 (c) : second essai apres une erreur "document verrouille".
+    Dim isRetry As Boolean
+    isRetry = (Right$(source, Len(RETRY_TAG)) = RETRY_TAG)
+    If isRetry Then source = Left$(source, Len(source) - Len(RETRY_TAG))
+    If Not modConfig.CfgB("GreetingEnabled", True) Then Exit Sub
+
+    Dim mi As Object
+    Dim wd As Object
+    Set mi = Nothing
+    Set wd = Nothing
+
+    On Error Resume Next
+    If source = "inline" Then
+        If Not Application.ActiveExplorer Is Nothing Then
+            Set mi = Application.ActiveExplorer.ActiveInlineResponse
+            Set wd = Application.ActiveExplorer.ActiveInlineResponseWordEditor
+        End If
+    Else
+        If Not Application.ActiveInspector Is Nothing Then
+            Set mi = Application.ActiveInspector.CurrentItem
+            Set wd = Application.ActiveInspector.WordEditor
+        End If
+    End If
+    On Error GoTo ErrH
+
+    If mi Is Nothing Or wd Is Nothing Then
+        modDebugLog.DDebug MOD_NAME, "Brouillon/editeur introuvable a l'echeance (" & source & ")"
+        Exit Sub
+    End If
+    If Not IsReplyCandidate(mi) Then Exit Sub
+
+    ' --- Destinataire A -> SMTP -> prenom (v1.2 : premier A qui n'est pas soi) ---
+    Dim nTo As Long
+    nTo = CountToRecipients(mi)
+    Dim recip As Object
+    Set recip = FirstOtherToRecipient(mi)
+    Dim smtp As String
+    smtp = ""
+    If Not recip Is Nothing Then smtp = RecipientSmtp(recip)
+    If nTo <= 1 Then
+        If Len(smtp) = 0 Then
+            modDebugLog.DDebug MOD_NAME, "SMTP destinataire non resolu (ou reponse a soi-meme)"
+            Exit Sub
+        End If
+    End If
+
+    ' Pack v3 (C18) : prenom lu dans l'annuaire Exchange (GetExchangeUser.
+    ' FirstName) quand le destinataire y figure - fiable, couvre les adresses
+    ' sans forme prenom.nom ; la deduction depuis l'adresse reste le repli.
+    Dim firstName As String
+    firstName = ""
+    If Not recip Is Nothing Then firstName = GalFirstName(recip)
+    If Len(firstName) = 0 And Len(smtp) > 0 Then
+        firstName = FirstNameFromSmtp(smtp)
+        ' v1.4 (b) : l'adresse n'a pas d'accents.
+        If Len(firstName) > 0 Then firstName = WithAccents(firstName, smtp, recip)
+    End If
+    If Len(firstName) = 0 And nTo <= 1 Then
+        modDebugLog.DDebug MOD_NAME, "Pas de prenom (annuaire / forme prenom.nom) : " & smtp
+        Exit Sub
+    End If
+
+    ' --- Bonjour ou prenom seul (deja salue aujourd'hui dans ce fil ?) ---
+    Dim greetWord As String
+    greetWord = Trim$(modConfig.Cfg("GreetingWord", ""))
+    If Len(greetWord) = 0 Then greetWord = modConfig.T("Bonjour", "Hello")
+    Dim already As Boolean
+    already = GreetedTodayInThread(Left$(mi.ConversationIndex, 44), greetWord)
+
+    Dim greetLine As String, allLine As String
+    greetLine = ""
+    allLine = ""
+    If Len(firstName) > 0 Then
+        If already Then
+            greetLine = firstName & ","
+        Else
+            greetLine = greetWord & " " & firstName & ","
+        End If
+    End If
+    If nTo > 1 Then
+        If already Then
+            allLine = modConfig.T(ChrW(192) & " tous,", "All,")
+        Else
+            allLine = greetWord & " " & modConfig.T("~a tous,", "all,")
+        End If
+    End If
+
+    ' --- Anti double insertion (inline puis pop-out, double evenement) ---
+    Dim bodyHead As String
+    On Error Resume Next
+    bodyHead = Left$(mi.Body, 120)
+    On Error GoTo ErrH
+    If Len(greetLine) > 0 Then
+        If InStr(1, bodyHead, greetLine, vbTextCompare) > 0 Then Exit Sub
+    End If
+    If Len(allLine) > 0 Then
+        If InStr(1, bodyHead, allLine, vbTextCompare) > 0 Then Exit Sub
+    End If
+    ' v1.3 (F5-16) : texte qui commence DEJA par le mot de salutation
+    ' ("Bonjour," d'une relance preparee, salutation tapee avant
+    ' l'echeance) : rien a ajouter.
+    Dim headTxt As String
+    headTxt = LTrim$(Replace(Replace(Replace(Replace(bodyHead, vbCr, " "), vbLf, " "), vbTab, " "), ChrW(160), " "))
+    If Len(greetWord) > 0 Then
+        If StrComp(Left$(headTxt, Len(greetWord)), greetWord, vbTextCompare) = 0 Then
+            modDebugLog.DDebug MOD_NAME, "Texte deja ouvert par la salutation : rien d'insere (" & source & ")"
+            Exit Sub
+        End If
+    End If
+
+    Dim block As String
+    block = greetLine
+    If Len(allLine) > 0 Then
+        If Len(block) > 0 Then block = block & vbCr
+        block = block & allLine
+    End If
+    If Len(block) = 0 Then Exit Sub
+
+    ' --- Insertion en tete via l'editeur Word, curseur sous la salutation ---
+    Dim rng As Object
+    Set rng = wd.Range(0, 0)
+    rng.InsertBefore block & vbCr & vbCr
+    On Error Resume Next
+    wd.Application.Selection.SetRange rng.End, rng.End
+    On Error GoTo ErrH
+
+    modDebugLog.DInfo MOD_NAME, "Insere '" & Replace(block, vbCr, " / ") & "' (" & source & ", " & nTo & " A)"
+    Exit Sub
+ErrH:
+    ' v1.4 (c) : brouillon encore verrouille -> un seul nouvel essai.
+    If Err.Number = ERR_LOCKED And Not isRetry Then
+        modDebugLog.DInfo MOD_NAME, "Brouillon verrouille (" & source & ") : nouvel essai dans " & RETRY_SEC & " s"
+        modDefer.Arm "ReplyGreeting", RETRY_SEC, source & RETRY_TAG
+        Exit Sub
+    End If
+    modDebugLog.DError MOD_NAME, "InsertGreetingDeferred error " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+'=============================================================================
+' IsReplyCandidate - brouillon neuf (EntryID vide), enfant d'un fil
+' (ConversationIndex > 44 chars, meme test que modReplyInPlace), avec
+' au moins un destinataire dans le champ A (les CC sont ignores) ; un seul
+' si GreetingReplyAll=0 (v1.2).
+' v1.3 (F5-16) : jamais un brouillon de relance du suivi des mails (il porte
+' deja sa salutation).
+'=============================================================================
+Private Function IsReplyCandidate(ByVal itm As Object) As Boolean
+    IsReplyCandidate = False
+    On Error GoTo Done
+    If itm Is Nothing Then Exit Function
+    If Not (TypeOf itm Is Outlook.MailItem) Then Exit Function
+
+    Dim mi As Outlook.MailItem
+    Set mi = itm
+    If Len(mi.entryID) > 0 Then Exit Function
+    If Len(mi.ConversationIndex) <= 44 Then Exit Function
+    Dim fuProp As Object
+    Set fuProp = mi.UserProperties.Find(FOLLOWUP_PROP)
+    If Not fuProp Is Nothing Then Exit Function
+    Dim nTo As Long
+    nTo = CountToRecipients(mi)
+    If nTo < 1 Then Exit Function
+    If nTo > 1 Then
+        If Not modConfig.CfgB("GreetingReplyAll", True) Then Exit Function
+    End If
+
+    IsReplyCandidate = True
+Done:
+End Function
+
+Private Function CountToRecipients(ByVal mi As Object) As Long
+    CountToRecipients = 0
+    On Error GoTo Done
+    Dim r As Object
+    Dim nb As Long
+    nb = 0
+    For Each r In mi.Recipients
+        If r.Type = 1 Then nb = nb + 1      ' 1 = olTo
+    Next r
+    CountToRecipients = nb
+Done:
+End Function
+
+'=============================================================================
+' FirstOtherToRecipient (v1.2) - premier destinataire A dont l'adresse n'est
+' pas la mienne (Repondre a tous : l'expediteur d'origine vient en tete).
+' Nothing si aucun (reponse a soi-meme).
+'=============================================================================
+Private Function FirstOtherToRecipient(ByVal mi As Object) As Object
+    Set FirstOtherToRecipient = Nothing
+    On Error GoTo Done
+    Dim r As Object, adr As String
+    For Each r In mi.Recipients
+        If r.Type = 1 Then
+            adr = LCase$(RecipientSmtp(r))
+            If Len(adr) > 0 Then
+                ' v1.4 (d) : toutes mes adresses (modSmtp.MyAddresses).
+                If Not modSmtp.IsMyAddress(adr) Then
+                    Set FirstOtherToRecipient = r
+                    Exit Function
+                End If
+            End If
+        End If
+    Next r
+Done:
+End Function
+
+'=============================================================================
+' RecipientSmtp - adresse SMTP d'un destinataire. Resout les adresses
+' Exchange (type EX) via PR_SMTP_ADDRESS puis GetExchangeUser en repli.
+'=============================================================================
+Private Function RecipientSmtp(ByVal toRecip As Object) As String
+    RecipientSmtp = ""
+    On Error GoTo Done
+    Const PR_SMTP As String = "http://schemas.microsoft.com/mapi/proptag/0x39FE001F"
+    If toRecip Is Nothing Then Exit Function
+
+    Dim addr As String
+    addr = ""
+    On Error Resume Next
+    addr = toRecip.Address
+    On Error GoTo Done
+
+    If InStr(addr, "@") > 0 Then
+        RecipientSmtp = addr
+        Exit Function
+    End If
+
+    ' Adresse Exchange (EX) : resolution SMTP
+    On Error Resume Next
+    Dim ae As Object
+    Set ae = toRecip.AddressEntry
+    If Not ae Is Nothing Then
+        addr = ae.PropertyAccessor.GetProperty(PR_SMTP)
+        If InStr(addr, "@") = 0 Then
+            Dim exu As Object
+            Set exu = ae.GetExchangeUser
+            If Not exu Is Nothing Then addr = exu.PrimarySmtpAddress
+        End If
+    End If
+    On Error GoTo Done
+    If InStr(addr, "@") > 0 Then RecipientSmtp = addr
+Done:
+End Function
+
+'=============================================================================
+' GalFirstName (pack v3 - C18) - prenom d'un destinataire depuis
+' l'annuaire Exchange (AddressEntry.GetExchangeUser.FirstName), "" sinon.
+' Capitalisation conservee telle que dans l'annuaire ; chiffres refuses.
+' v1.2 : recoit le destinataire (et non plus le mail).
+'=============================================================================
+Private Function GalFirstName(ByVal toRecip As Object) As String
+    GalFirstName = ""
+    On Error Resume Next
+    If toRecip Is Nothing Then Exit Function
+    Dim ae As Object, exu As Object, fn As String
+    Set ae = toRecip.AddressEntry
+    If ae Is Nothing Then Exit Function
+    Set exu = ae.GetExchangeUser
+    If exu Is Nothing Then Exit Function
+    fn = Trim$(CStr(exu.FirstName))
+    If Len(fn) < 2 Then Exit Function
+    Dim i As Long
+    For i = 1 To Len(fn)
+        If Mid$(fn, i, 1) Like "#" Then Exit Function
+    Next i
+    GalFirstName = fn
+End Function
+
+'=============================================================================
+' FirstNameFromSmtp - extrait le prenom d'une adresse prenom.nom@domaine.
+' Renvoie "" si la forme ne colle pas : pas de point avant l'arobase,
+' token < 2 caracteres (initiale type j.dupont), token contenant un
+' chiffre. Capitalise chaque segment separe par un tiret
+' (jean-pierre.durand@ -> Jean-Pierre).
+'=============================================================================
+Private Function FirstNameFromSmtp(ByVal smtp As String) As String
+    FirstNameFromSmtp = ""
+    On Error GoTo Done
+
+    Dim p As Long
+    p = InStr(smtp, "@")
+    If p < 2 Then Exit Function
+
+    Dim localPart As String
+    localPart = Left$(smtp, p - 1)
+
+    Dim q As Long
+    q = InStr(localPart, ".")
+    If q < 3 Then Exit Function             ' pas de point, ou initiale seule
+
+    Dim tok As String
+    tok = LCase$(Left$(localPart, q - 1))
+
+    Dim i As Long
+    For i = 1 To Len(tok)
+        If Mid$(tok, i, 1) Like "#" Then Exit Function
+    Next i
+
+    ' Capitalisation par segment (tirets conserves : jean-pierre -> Jean-Pierre)
+    Dim parts() As String
+    parts = Split(tok, "-")
+    For i = LBound(parts) To UBound(parts)
+        If Len(parts(i)) > 0 Then
+            parts(i) = UCase$(Left$(parts(i), 1)) & Mid$(parts(i), 2)
+        End If
+    Next i
+
+    FirstNameFromSmtp = Join(parts, "-")
+Done:
+End Function
+
+'=============================================================================
+' WithAccents (v1.4) - rend ses accents a un prenom tire d'une adresse :
+' d'abord le mot correspondant du nom affiche du destinataire ("Frederic"
+' retrouve dans "DUPONT Frederic" ecrit avec ses accents), sinon la liste des
+' prenoms courants. Prenom compose : chaque partie est traitee a part.
+' Sans correspondance : le prenom est rendu tel quel.
+'=============================================================================
+Private Function WithAccents(ByVal firstName As String, ByVal smtp As String, _
+                             ByVal toRecip As Object) As String
+    WithAccents = firstName
+    On Error GoTo Done
+
+    Dim shown As String
+    shown = ""
+    On Error Resume Next
+    If Not toRecip Is Nothing Then shown = CStr(toRecip.Name)
+    On Error GoTo Done
+
+    ' Mots du nom affiche (separateurs courants -> espace).
+    Dim words() As String, i As Long, k As Long, sep As String
+    sep = ",;()[]<>""'-_/." & vbTab & ChrW(160)
+    For i = 1 To Len(sep)
+        shown = Replace(shown, Mid$(sep, i, 1), " ")
+    Next i
+    words = Split(shown, " ")
+
+    Dim isFr As Boolean
+    isFr = (LCase$(Right$(smtp, 3)) = ".fr")
+
+    Dim parts() As String, plain As String, best As String
+    parts = Split(firstName, "-")
+    For k = LBound(parts) To UBound(parts)
+        plain = LCase$(parts(k))
+        best = ""
+        For i = LBound(words) To UBound(words)
+            If Len(words(i)) = Len(plain) And Len(plain) > 1 Then
+                If StrComp(words(i), plain, vbTextCompare) <> 0 Then
+                    If LCase$(modContactCommon.StripAccents(words(i))) = plain Then
+                        best = UCase$(Left$(words(i), 1)) & LCase$(Mid$(words(i), 2))
+                        Exit For
+                    End If
+                End If
+            End If
+        Next i
+        If Len(best) = 0 Then best = KnownFirstName(plain, isFr)
+        If Len(best) > 0 Then parts(k) = best
+    Next k
+    WithAccents = Join(parts, "-")
+Done:
+End Function
+
+Private Function KnownFirstName(ByVal plain As String, ByVal isFr As Boolean) As String
+    KnownFirstName = LookupName(FN_ALWAYS1, plain)
+    If Len(KnownFirstName) = 0 Then KnownFirstName = LookupName(FN_ALWAYS2, plain)
+    If Len(KnownFirstName) = 0 And isFr Then KnownFirstName = LookupName(FN_FR_ONLY, plain)
+End Function
+
+Private Function LookupName(ByVal table As String, ByVal plain As String) As String
+    LookupName = ""
+    Dim p As Long, q As Long
+    If Len(plain) < 2 Then Exit Function
+    p = InStr(1, table, "|" & plain & "=", vbBinaryCompare)
+    If p = 0 Then Exit Function
+    p = p + Len(plain) + 2
+    q = InStr(p, table, "|")
+    If q <= p Then Exit Function
+    Dim nm As String
+    nm = Mid$(table, p, q - p)
+    nm = Replace(nm, "1", ChrW(233))
+    nm = Replace(nm, "2", ChrW(232))
+    nm = Replace(nm, "4", ChrW(235))
+    nm = Replace(nm, "5", ChrW(238))
+    nm = Replace(nm, "6", ChrW(239))
+    nm = Replace(nm, "7", ChrW(244))
+    nm = Replace(nm, "8", ChrW(231))
+    LookupName = nm
+End Function
+
+'=============================================================================
+' GreetedTodayInThread - True si un mail du MEME fil (44 premiers chars du
+' ConversationIndex) a deja ete ENVOYE AUJOURD'HUI avec le mot de
+' salutation dans SA partie redigee (le corps est tronque au premier
+' marqueur de citation pour ne pas compter le "Bonjour" de l'interlocuteur
+' dans le fil cite). Items.Restrict sur [SentOn] (date au format du poste,
+' v1.1), garde-fou 300 items.
+' v1.4 (a) : une reponse deja RANGEE aujourd'hui (elle n'est plus dans les
+' Elements envoyes) compte aussi.
+'=============================================================================
+Private Function GreetedTodayInThread(ByVal threadKey As String, _
+                                      ByVal greetWord As String) As Boolean
+    GreetedTodayInThread = False
+    On Error GoTo Done
+    If Len(threadKey) < 44 Then Exit Function
+    If modReplyInPlace.FiledTodayInThread(threadKey) Then
+        GreetedTodayInThread = True
+        Exit Function
+    End If
+
+    Dim ns As Object
+    Set ns = Application.GetNamespace("MAPI")
+    Dim sentFld As Object
+    Set sentFld = ns.GetDefaultFolder(olFolderSentMail)
+    If sentFld Is Nothing Then Exit Function
+
+    Dim filterStr As String
+    filterStr = "[SentOn] >= '" & Format$(Date, "ddddd") & " 00:00'"
+
+    Dim itms As Object
+    Set itms = sentFld.items.Restrict(filterStr)
+
+    Dim itm As Object
+    Dim guard As Long
+    guard = 0
+    For Each itm In itms
+        guard = guard + 1
+        If guard > 300 Then Exit For
+        If TypeOf itm Is Outlook.MailItem Then
+            If Left$(itm.ConversationIndex, 44) = threadKey Then
+                If InStr(1, OwnTextHead(itm), greetWord, vbTextCompare) > 0 Then
+                    GreetedTodayInThread = True
+                    Exit Function
+                End If
+            End If
+        End If
+    Next itm
+Done:
+End Function
+
+'=============================================================================
+' OwnTextHead - debut de la partie REDIGEE d'un mail envoye : le corps est
+' tronque au premier marqueur de citation ("De :", "From:",
+' "-----Message d'origine") puis plafonne a 400 caracteres.
+'=============================================================================
+Private Function OwnTextHead(ByVal itm As Object) As String
+    OwnTextHead = ""
+    On Error GoTo Done
+
+    Dim body As String
+    body = Left$(itm.body, 2000)
+
+    Dim cutPos As Long
+    cutPos = Len(body) + 1
+
+    Dim markers As Variant
+    markers = Array("De :", "From:", "-----")
+    Dim i As Long
+    Dim p As Long
+    For i = LBound(markers) To UBound(markers)
+        p = InStr(1, body, CStr(markers(i)), vbBinaryCompare)
+        If p > 0 And p < cutPos Then cutPos = p
+    Next i
+
+    If cutPos > 400 Then cutPos = 400
+    OwnTextHead = Left$(body, cutPos - 1)
+Done:
+End Function

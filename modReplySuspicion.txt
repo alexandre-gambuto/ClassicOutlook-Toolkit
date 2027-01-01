@@ -1,0 +1,782 @@
+Option Explicit
+
+'=============================================================================
+' modReplySuspicion  (v6.0 - 2026-12-23)
+'
+' v6.0 (2026-12-23) : LA PROPOSITION DE SUIVI NE BLOQUE PLUS.
+'   (a) Avant : une question ouverte 2 secondes apres l'envoi, qui arretait le
+'       travail en cours jusqu'a la reponse (ou 8 s). Mesure depuis le
+'       17/11 : 17 affichees, 16 refusees en 1 a 9 s, 1 expiree, aucun suivi.
+'       Maintenant : une notification de 12 secondes avec un bouton "Suivre"
+'       (modNotify.NotifyAction). Rien a faire si le suivi est inutile.
+'   (b) Un clic enregistre le suivi comme avant (delai par defaut), aussi
+'       quand le mail a ete range entre-temps (NoteMoved tient a jour les
+'       propositions affichees).
+'   (c) Commande TrackSuggestedMail : suit le dernier mail propose, meme une
+'       fois la notification fermee (20 dernieres propositions gardees).
+'   (d) L'ancienne question reste le moyen de secours quand une notification
+'       avec bouton n'est pas possible (notifications desactivees, ancien
+'       affichage des notifications, editeur VBA ouvert).
+'   Dependances : modNotify v4.8 (NotifyAction), modDefer v1.21 (cle
+'   "TrackSent").
+' v5.1 (2026-11-16) : audit 11/2026 - F10-06 / F1-04, F4-04 (choix A), F4-20 :
+'   (a) IDENTIFIANT SUIVI AU DEPLACEMENT (F10-06). Sur Exchange, l'EntryID
+'       d'un mail change quand il est deplace : la reponse rangee par
+'       modReplyInPlace (ou classee par QuickMove) avant le differe +2 s
+'       n'etait plus retrouvee et la proposition de suivi n'apparaissait
+'       presque jamais (170 cas sur 177 au journal). NoteMoved (appelee par
+'       modQuickMove.MoveItemTo a chaque deplacement) remplace l'ancien
+'       identifiant par le nouveau dans la file ; si le nouveau est inconnu,
+'       le mail est cherche dans le dossier cible (meme objet, envoye depuis
+'       moins de 30 min). "Item introuvable" passe au niveau INFO.
+'   (b) TEXTE ANALYSE = TEXTE ECRIT PAR L'UTILISATEUR (F4-04, choix A) :
+'       corps coupe au premier marqueur d'historique ("De :", "From:",
+'       "-----Message", " a ecrit :", " wrote:", ligne de soulignes) et a la
+'       signature (SignatureTextMarker si defini), 3 000 caracteres au plus.
+'       Avant, tout l'historique cite comptait : 3 mots-cles s'y trouvaient
+'       presque toujours (215 propositions, 3 acceptees).
+'   (c) SANS ACCENTS (F4-20) : objet, texte et mots-cles sont compares sans
+'       accents (modContactCommon.StripAccents), comme l'annonce config.ini ;
+'       "reponse", "repondre", "vos disponibilites" correspondent enfin a un
+'       texte accentue.
+'   (d) Choix journalise au niveau INFO (Suivre / Non / expiration) pour
+'       mesurer l'effet.
+'   (e) integration - F10-13 : objet du mail raccourci au journal
+'       (modDebugLog.LogClip, 20 caracteres).
+' v5 (2026-08-22) : revue UX pop-ups + traduction.
+'   (a) BUG CORRIGE : le sujet du mail etait concatene A L'INTERIEUR de T().
+'       T() applique A() a ses deux branches, donc tout sujet contenant
+'       "~e", "~a" ou "~o" - sequence parfaitement legitime dans un objet de
+'       mail - etait decode en accent et affiche faux. Le sujet passe
+'       desormais a l'exterieur de T(). Meme correctif que
+'       ThisOutlookSession v10.6 ; ce module etait l'un des 5 endroits
+'       restants (revue du 2026-08-22).
+'   (b) COMPTE A REBOURS RENDU SUR : les 8 s couraient meme quand la boite
+'       s'ouvrait DERRIERE une autre application - elle se fermait seule
+'       sans avoir ete vue et la proposition de suivi disparaissait en
+'       silence. C'est le pire cas possible pour ce module, dont toute la
+'       valeur tient a ne pas laisser passer un mail en attente. On tente
+'       modUi.BringOutlookToFront ; si Windows refuse le premier plan, le
+'       timeout est RETIRE (la boite attend un clic) plutot que de laisser
+'       expirer une decision que personne n'a lue.
+'   (c) Le libelle de bouton "&Non" etait en dur, jamais traduit.
+'   Dependance ajoutee : modUi.
+' v4.1 (2026-07-07) : (a) ANTI-COLLISION - le pop-up de suivi ne s'ouvre
+' plus PAR-DESSUS la fenetre de classement QuickMove des envoyes :
+' ProposeDeferredFollowup se re-arme (+5 s) tant que
+' ThisOutlookSession.QuickMovePromptBusy est vrai. (b) "Suivre" = VRAI
+' 1 clic : RecordSentMailQuick (delai par defaut ReplyDelayDays de config,
+' confirmation par toast) remplace RecordSentMail (InputBox du delai +
+' MsgBox de confirmation, soit 2 fenetres de plus apres le pop-up).
+' v4 (2026-07-05) : lecture config via getters modConfig (EnsureLoaded-safe)
+' au lieu des globales g_ en direct (SuspicionThreshold, KeywordsCap,
+' InternalDomains) : seuil a 0 apres un Ctrl+S VBE = TOUT mail suspect.
+' (v3 - 2026-06-13)
+' Purpose (EN): lightweight heuristic that flags sent mails likely awaiting a
+'   reply, to offer one-click tracking right after sending.
+'
+'   v2 FIX : the deferred handler used to re-locate the sent mail in the Sent
+'   Items folder BY SUBJECT. But modReplyInPlace.TryMoveSentItem (called from
+'   mSentItems_ItemAdd) moves the reply OUT of Sent Items into the parent
+'   folder in the same instant, BEFORE the +2s deferred fires. So the
+'   by-subject lookup either failed or matched a homonym (e.g. the original
+'   "TR:" / an unresolved draft) whose TO recipients = 0, raising the bogus
+'   "no TO recipient" dialog and breaking the whole follow-up flow. We now
+'   capture the real EntryID from mSentItems_ItemAdd (where the item is the
+'   actual sent mail, with a resolved EntryID) and resolve it later via
+'   GetItemFromID, which follows the mail into whatever folder it was filed.
+'
+' "Systeme expert" leger de detection des mails qui attendent probablement
+' une reponse, pour proposer un suivi en 1 clic juste apres l'envoi.
+'
+' PRINCIPE (non bloquant, par construction) :
+'   1. Application_ItemSend appelle EvaluateAndStore(Item) : calcul de score
+'      en LECTURE SEULE. Si le score franchit le seuil, on memorise le sujet
+'      dans un set de "candidats suspicion" (cle = sujet normalise). Pas
+'      d'EntryID ici : a l'envoi il est encore vide.
+'   2. mSentItems_ItemAdd appelle CaptureSentItem(Item) AVANT le deplacement
+'      ReplyInPlace : l'item a alors un EntryID stable. Si son sujet est un
+'      candidat, on stocke l'EntryID dans la file differee et on arme un
+'      differe modDefer +2s.
+'   3. +2s plus tard, ProposeDeferredFollowup depile la file, resout chaque
+'      mail via GetItemFromID et affiche une NOTIFICATION de 12 s avec un
+'      bouton "Suivre" (v6.0) -> TrackSuggested -> suivi en 1 clic via
+'      modMailResponseTracker.RecordSentMailQuick. Secours : pop-up
+'      auto-fermant 8 s (modMsgBoxCustom.MsgBoxC, compte a rebours visible
+'      sur le bouton Non).
+'      v5.1 : un mail DEPLACE entre-temps change d'EntryID sur Exchange ;
+'      NoteMoved (appelee a chaque deplacement par modQuickMove.MoveItemTo)
+'      tient la file a jour.
+'
+' v2.1 (2026-06-10) : fix B10 - WScript.Shell.Popup remplace par
+'   modMsgBoxCustom.MsgBoxC. La sonde toasts (cf. modNotify) avait etabli
+'   que le timeout de Popup est NEUTRALISE dans cet environnement : le
+'   pop-up "auto-fermant 3 s" restait en realite affiche jusqu'au clic.
+'   MsgBoxC (hook Win32 valide par sonde) ferme reellement a l'echeance ;
+'   delai porte a 8 s reels (3 s ne fermait jamais en pratique, et 8 s
+'   laissent le temps de lire le sujet) ; timeout => vbNo => aucun suivi,
+'   meme semantique que l'ancien retour -1.
+'
+' v3 (2026-06-13) : le differe +2s passe par modDefer (Application.OnTime
+'   n'existe pas dans Outlook : erreur 438 avalee -> le pop-up de suivi ne
+'   s'affichait JAMAIS depuis la v2). Aucun autre changement.
+'
+' SCORING (seuil >= modConfig.SuspicionThreshold()) :
+'   +2  : "?" dans le sujet
+'   +1  : par mot-cle d'attente (sujet + texte propre du corps, v5.1),
+'         plafonne (modConfig.KeywordsCap) ; comparaison sans accents
+'   +1  : au moins un destinataire externe
+'   Exclusions dures (score 0) : mail a soi-meme uniquement / aucun destinataire.
+'
+' DEPENDANCES : modMailResponseTracker, modMsgBoxCustom (v2), modDebugLog,
+' modSmtp, modContactCommon (StripAccents), modConfig. Late binding partout.
+'=============================================================================
+
+Private Const MOD_NAME As String = "ReplySusp"
+Private Const MOD_VERSION As String = "v6.0 - 2026-12-23"
+
+' Parametres externalises dans config.ini (lus par les getters modConfig,
+' qui appellent EnsureLoaded) :
+'   SuspicionThreshold()  (SuspicionThreshold, defaut 3) - score declenchant
+'   KeywordsCap()         (KeywordsCap, defaut 3)        - plafond mots-cles
+'   SuspicionKeywords()   (SuspicionKeywords)            - liste des mots-cles
+'   SignatureTextMarker() (SignatureTextMarker)          - debut de signature
+'   Domaines internes : modSmtp.IsInternalDomain (InternalDomains)
+
+' v5.1 (F4-04) : longueur maximale du texte propre analyse.
+Private Const OWN_TEXT_MAX As Long = 3000
+
+' --- Etat module-level (declare AVANT toute procedure) ---
+' mCandidates  : set des sujets normalises juges suspects a l'ItemSend.
+'                 cle = sujet normalise, valeur = True. Volatil (session).
+' mPending     : file des EntryID a traiter en differe (cle = EntryID).
+' mTimerArmed  : garde anti-double-armement du differe.
+Private mCandidates As Object             ' Scripting.Dictionary (sujet -> True)
+Private mPending As Object                ' Scripting.Dictionary (EntryID -> sujet)
+Private mTimerArmed As Boolean
+' v5.1 (F10-06) : mail de la file deplace sans nouvel EntryID connu :
+' ancien EntryID -> "EntryID|StoreID" du dossier cible (repli de recherche).
+Private mMovedTo As Object                ' Scripting.Dictionary
+' v6.0 : propositions affichees, de la plus ancienne a la plus recente :
+' jeton -> EntryID (tenu a jour par NoteMoved) et jeton -> objet du mail.
+Private mOffers As Object                 ' Scripting.Dictionary
+Private mOfferSubj As Object              ' Scripting.Dictionary
+Private mOfferSeq As Long
+Private Const OFFER_KEEP As Long = 20
+Private Const OFFER_MS As Long = 12000    ' duree d'affichage de la notification
+
+' Mots-cles d'attente de reponse (compares en LCase).
+
+'=============================================================================
+' ModVersion - version REELLEMENT chargee dans le VBE.
+'=============================================================================
+Public Function ModVersion() As String
+    ModVersion = MOD_VERSION
+End Function
+
+Private Function AwaitKeywords() As Variant
+    ' Pack v3 (C17) : liste lue dans config.ini (SuspicionKeywords, separateur
+    ' |). Repli = la liste FR historique si la cle est vide : ce sont des
+    ' DONNEES utilisateur (vocabulaire), pas de l'interface -> config, pas T().
+    Dim raw As String
+    raw = Trim$(modConfig.SuspicionKeywords())
+    If Len(raw) > 0 Then
+        Dim arr() As String, i As Long
+        arr = Split(raw, "|")
+        For i = LBound(arr) To UBound(arr)
+            ' v5.1 (F4-20) : mots-cles sans accents, comme le texte compare.
+            arr(i) = NormText(Trim$(arr(i)))
+        Next i
+        AwaitKeywords = arr
+        Exit Function
+    End If
+    AwaitKeywords = Array( _
+        "merci de", "pouvez-vous", "pourriez-vous", "pouvez vous", _
+        "pourriez vous", "avant le", "d'ici", "dans l'attente", _
+        "retour", "confirmer", "confirmation", "validation", "valider", _
+        "votre avis", "vos disponibilites", "me dire", "repondre", _
+        "reponse", "feriez-vous", "serait-il possible")
+End Function
+
+'=============================================================================
+' POINT D'ENTREE 1 : Application_ItemSend (LECTURE SEULE).
+' Calcule le score. Si suspicion, memorise le SUJET comme candidat.
+' AUCUN pop-up, AUCUN Save, AUCUN deplacement, AUCUN EntryID (encore vide).
+'=============================================================================
+Public Sub EvaluateAndStore(ByVal Item As Object)
+    On Error Resume Next
+
+    If Item Is Nothing Then Exit Sub
+    If Item.Class <> 43 Then Exit Sub          ' 43 = olMail
+
+    Dim score As Long
+    score = ComputeScore(Item)
+
+    modDebugLog.DTrace MOD_NAME, "EvaluateAndStore score=" & score & _
+        " '" & modDebugLog.LogClip(CStr(Item.subject)) & "'"
+
+    If score < modConfig.SuspicionThreshold() Then Exit Sub
+
+    EnsureCandidates
+    Dim key As String
+    key = NormSubject(CStr(Item.subject))
+    If Len(key) = 0 Then Exit Sub
+    mCandidates(key) = True
+
+    modDebugLog.DInfo MOD_NAME, "Suspicion attente reponse (score " & score & _
+        ") : '" & modDebugLog.LogClip(CStr(Item.subject)) & "'"
+
+    On Error GoTo 0
+End Sub
+
+'=============================================================================
+' POINT D'ENTREE 2 : mSentItems_ItemAdd (AVANT le deplacement ReplyInPlace).
+' Si le sujet de l'item est un candidat memorise a l'ItemSend, on capture son
+' EntryID et on arme le differe +2s. On consomme le candidat (un seul suivi
+' par envoi).
+'
+' IMPORTANT : appeler CaptureSentItem AVANT modReplyInPlace.TryMoveSentItem
+' dans mSentItems_ItemAdd. v5.1 (F10-06) : l'EntryID ne survit PAS au
+' deplacement sur Exchange (constate sur le poste) ; chaque deplacement fait
+' par le toolkit passe par modQuickMove.MoveItemTo, qui appelle NoteMoved
+' pour remplacer l'identifiant dans la file.
+'=============================================================================
+Public Sub CaptureSentItem(ByVal Item As Object)
+    On Error Resume Next
+
+    If mCandidates Is Nothing Then Exit Sub
+    If mCandidates.count = 0 Then Exit Sub
+    If Item Is Nothing Then Exit Sub
+    If Item.Class <> 43 Then Exit Sub
+
+    Dim key As String
+    key = NormSubject(CStr(Item.subject))
+    If Len(key) = 0 Then Exit Sub
+    If Not mCandidates.Exists(key) Then Exit Sub
+
+    ' Consomme le candidat (evite de re-suivre des homonymes ulterieurs).
+    mCandidates.Remove key
+
+    Dim eid As String
+    eid = CStr(Item.entryID)
+    If Len(eid) = 0 Then
+        ' Tres rare a ce stade ; sans EntryID on ne peut pas suivre proprement.
+        modDebugLog.DDebug MOD_NAME, "CaptureSentItem : EntryID vide, candidat abandonne"
+        Exit Sub
+    End If
+
+    EnsurePending
+    If Not mPending.Exists(eid) Then mPending(eid) = CStr(Item.subject)
+
+    modDebugLog.DTrace MOD_NAME, "CaptureSentItem : EntryID capture pour '" & _
+        modDebugLog.LogClip(CStr(Item.subject)) & "'"
+
+    If Not mTimerArmed Then
+        mTimerArmed = True
+        modDefer.Arm "ReplySusp", 2
+    End If
+
+    On Error GoTo 0
+End Sub
+
+'=============================================================================
+' v5.1 (F10-06) : NoteMoved - un mail vient d'etre deplace par le toolkit
+' (appelee par modQuickMove.MoveItemTo, pour TOUT deplacement : sans effet
+' si l'ancien EntryID n'est pas dans la file).
+'   newEID non vide : la file suit le mail sous son nouvel identifiant.
+'   newEID vide (Move n'a rien renvoye) : on note le dossier cible ; le
+'   differe y cherchera le mail (meme objet, envoye depuis moins de 30 min).
+'=============================================================================
+Public Sub NoteMoved(ByVal oldEID As String, ByVal newEID As String, _
+                     Optional ByVal destFolder As Object = Nothing)
+    On Error Resume Next
+    If Len(oldEID) = 0 Then Exit Sub
+    OfferMoved oldEID, newEID, destFolder        ' v6.0
+    If mPending Is Nothing Then Exit Sub
+    If Not mPending.Exists(oldEID) Then Exit Sub
+
+    Dim subj As String
+    subj = CStr(mPending(oldEID))
+    If Len(newEID) > 0 Then
+        If StrComp(newEID, oldEID, vbBinaryCompare) = 0 Then Exit Sub
+        mPending.Remove oldEID
+        If Not mPending.Exists(newEID) Then mPending.Add newEID, subj
+        modDebugLog.DDebug MOD_NAME, "NoteMoved : file mise a jour (nouvel EntryID)"
+    ElseIf Not destFolder Is Nothing Then
+        RememberTarget oldEID, destFolder
+        modDebugLog.DInfo MOD_NAME, "NoteMoved : nouvel EntryID inconnu, recherche prevue dans le dossier cible"
+    End If
+End Sub
+
+' Dossier cible d'un mail deplace sans nouvel EntryID connu (FindMovedItem).
+Private Sub RememberTarget(ByVal oldEID As String, ByVal destFolder As Object)
+    On Error Resume Next
+    If mMovedTo Is Nothing Then
+        Set mMovedTo = CreateObject("Scripting.Dictionary")
+        mMovedTo.CompareMode = 0      ' BinaryCompare (EntryID exact)
+    End If
+    mMovedTo(oldEID) = CStr(destFolder.EntryID) & "|" & CStr(destFolder.StoreID)
+End Sub
+
+' v6.0 : le mail d'une proposition affichee vient d'etre deplace.
+Private Sub OfferMoved(ByVal oldEID As String, ByVal newEID As String, ByVal destFolder As Object)
+    On Error Resume Next
+    If mOffers Is Nothing Then Exit Sub
+    If mOffers.count = 0 Then Exit Sub
+    Dim k As Variant
+    For Each k In mOffers.keys
+        If StrComp(CStr(mOffers(k)), oldEID, vbBinaryCompare) = 0 Then
+            If Len(newEID) > 0 Then
+                mOffers(k) = newEID
+            ElseIf Not destFolder Is Nothing Then
+                RememberTarget oldEID, destFolder
+            End If
+        End If
+    Next k
+End Sub
+
+'=============================================================================
+' POINT D'ENTREE 3 : differe (+2s), appele par modDefer (cle ReplySusp).
+' Depile la file d'EntryID, resout chaque mail via GetItemFromID et propose
+' le suivi. v5.1 : un mail deplace entre-temps est suivi sous son nouvel
+' EntryID (NoteMoved) ; a defaut, recherche dans le dossier cible.
+'=============================================================================
+Public Sub ProposeDeferredFollowup()
+    On Error GoTo Done
+
+    ' v4.1 : anti-collision. Si la fenetre unique de classement QuickMove
+    ' est ouverte (PromptForSentItem), on ne s'ouvre PAS par-dessus : on se
+    ' re-arme +5 s (mTimerArmed reste vrai, la file mPending est intacte).
+    If ThisOutlookSession.QuickMovePromptBusy Then
+        modDefer.Arm "ReplySusp", 5
+        modDebugLog.DTrace MOD_NAME, "Prompt QuickMove occupe -> re-arme +5s"
+        Exit Sub
+    End If
+
+    mTimerArmed = False
+    If mPending Is Nothing Then Exit Sub
+    If mPending.count = 0 Then Exit Sub
+
+    Dim keyList As Variant
+    keyList = mPending.keys
+
+    ' v5.1 : la file peut changer pendant un pop-up (NoteMoved remplace un
+    ' identifiant) : chaque cle est relue avant usage, et ce qui reste a la
+    ' fin est re-arme.
+    Dim k As Variant
+    Dim eid As String, subj As String
+    For Each k In keyList
+        eid = CStr(k)
+        If mPending.Exists(eid) Then
+            subj = CStr(mPending(eid))
+            mPending.Remove eid
+            ProposeForEntryID eid, subj
+        End If
+    Next k
+    If mPending.count > 0 And Not mTimerArmed Then
+        mTimerArmed = True
+        modDefer.Arm "ReplySusp", 2
+    End If
+    Exit Sub
+
+Done:
+    mTimerArmed = False
+    modDebugLog.DError MOD_NAME, "ProposeDeferredFollowup err " & Err.Number & _
+        " - " & Err.Description
+End Sub
+
+'=============================================================================
+' v6.0 : mail d'une proposition (Nothing si introuvable ou si ce n'est pas un
+' mail). Deplace sans nouvel identifiant connu (F10-06) : recherche dans le
+' dossier cible note par NoteMoved.
+'=============================================================================
+Private Function ResolveMail(ByVal entryID As String, ByVal subj As String) As Object
+    On Error Resume Next
+    Set ResolveMail = Nothing
+    If Len(entryID) = 0 Then Exit Function
+    Dim itm As Object, cls As Long
+    Set itm = Nothing
+    Set itm = Application.Session.GetItemFromID(entryID)
+    Err.Clear
+    If itm Is Nothing Then Set itm = FindMovedItem(entryID, subj)
+    If itm Is Nothing Then
+        ' v5.1 : INFO (avant DEBUG, invisible au niveau du poste).
+        modDebugLog.DInfo MOD_NAME, "ResolveMail : item introuvable (EntryID perime)"
+        Exit Function
+    End If
+    cls = 0
+    cls = itm.Class
+    If cls = 43 Then Set ResolveMail = itm
+End Function
+
+'=============================================================================
+' Resout le mail par EntryID et propose son suivi. v6.0 : notification avec un
+' bouton (OfferByToast) ; a defaut, pop-up auto-fermant 8 s. "Suivre" :
+' RecordSentMailQuick recoit l'OBJET MAIL REEL (recipients TO resolus) =
+' enregistrement IMMEDIAT (delai par defaut, toast).
+'=============================================================================
+Private Sub ProposeForEntryID(ByVal entryID As String, Optional ByVal subj As String = "")
+    On Error Resume Next
+
+    Dim itm As Object
+    Set itm = ResolveMail(entryID, subj)
+    If itm Is Nothing Then Exit Sub
+
+    Dim subjectText As String
+    subjectText = CStr(itm.subject)
+
+    ' v6.0
+    If OfferByToast(itm, entryID, subjectText) Then Exit Sub
+
+    ' v2.1 (B10) : MsgBoxC remplace WScript.Shell.Popup, dont le timeout
+    ' est neutralise dans cet environnement (sonde modNotify) : le pop-up
+    ' restait affiche jusqu'au clic. MsgBoxC ferme reellement a 8 s, avec
+    ' compte a rebours visible sur le bouton par defaut (Non) ; un timeout
+    ' clique Non => aucun suivi (meme semantique que l'ancien retour -1).
+    ' v5 : le SUJET est concatene A L'EXTERIEUR de T(). T() applique A() a
+    ' ses deux branches : un sujet contenant "~e", "~a" ou "~o" (chaine de
+    ' caracteres parfaitement legitime dans un objet de mail) etait decode
+    ' en accent a l'affichage, donc affiche faux. Meme correctif que
+    ' ThisOutlookSession v10.6.
+    Dim msgText As String
+    msgText = T("Ce mail semble attendre une r~eponse :", _
+                "This mail seems to expect a reply:") & vbCrLf & vbCrLf & _
+              Left(subjectText, 70) & vbCrLf & vbCrLf & _
+              T("Enregistrer un rappel de suivi ?", _
+                "Save a follow-up reminder?")
+
+    ' v5 : le compte a rebours de 8 s courait meme quand la boite s'ouvrait
+    ' DERRIERE une autre application - elle se fermait alors toute seule sans
+    ' avoir jamais ete vue, et la proposition de suivi etait perdue en
+    ' silence. On remonte Outlook au premier plan d'abord ; si Windows
+    ' refuse, on retire le timeout (timeoutMs=0) : la boite attend un clic
+    ' plutot que de disparaitre inapercue.
+    Dim timeoutMs As Long
+    If modUi.BringOutlookToFront() Then
+        timeoutMs = 8000
+    Else
+        timeoutMs = 0
+        modDebugLog.DInfo MOD_NAME, "Premier plan refuse -> pop-up suivi sans timeout"
+    End If
+
+    Dim rep As VbMsgBoxResult
+    rep = modMsgBoxCustom.MsgBoxC(msgText, vbYesNo + vbQuestion, _
+            T("Suivi Mails - Attente de r" & Chr(233) & "ponse ?", "Mail Tracking - Awaiting reply?"), _
+            T("&Suivre", "&Track"), T("&Non", "&No"), "", timeoutMs, 2)
+
+    If rep = vbYes Then
+        ' v5.1 (F4-04) : choix journalise en INFO pour mesurer l'effet.
+        modDebugLog.DInfo MOD_NAME, "Proposition de suivi : Suivre"
+        ' On passe directement l'objet mail resolu : recipients TO intacts.
+        ' v4.1 : variante 1 clic (delai par defaut + toast, zero fenetre).
+        modMailResponseTracker.RecordSentMailQuick itm
+    ElseIf modMsgBoxCustom.LastResultWasTimeout() Then
+        modDebugLog.DInfo MOD_NAME, "Proposition de suivi : expiration"
+    Else
+        modDebugLog.DInfo MOD_NAME, "Proposition de suivi : Non (rep=" & rep & ")"
+    End If
+
+    On Error GoTo 0
+End Sub
+
+'=============================================================================
+' v6.0 : proposition par notification.
+'   OfferByToast       : affiche la notification et memorise la proposition ;
+'                        False = notification avec bouton impossible.
+'   TrackSuggested     : cible modDefer "TrackSent" (clic sur "Suivre") ;
+'                        token = jeton de la proposition.
+'   TrackSuggestedMail : commande (Alt+F8), derniere proposition pas encore
+'                        suivie.
+'=============================================================================
+Private Function OfferByToast(ByVal itm As Object, ByVal entryID As String, _
+                              ByVal subjectText As String) As Boolean
+    On Error Resume Next
+    OfferByToast = False
+    Dim eidNow As String, token As String, shown As String, k As Variant
+    eidNow = ""
+    eidNow = CStr(itm.EntryID)
+    If Len(eidNow) = 0 Then eidNow = entryID
+
+    If mOffers Is Nothing Then
+        Set mOffers = CreateObject("Scripting.Dictionary")
+        Set mOfferSubj = CreateObject("Scripting.Dictionary")
+    End If
+    mOfferSeq = mOfferSeq + 1
+    token = CStr(mOfferSeq)
+    mOffers(token) = eidNow
+    mOfferSubj(token) = subjectText
+    Do While mOffers.count > OFFER_KEEP
+        For Each k In mOffers.keys           ' la premiere = la plus ancienne
+            DropOffer CStr(k)
+            Exit For
+        Next k
+    Loop
+
+    ' L'objet du mail reste hors de T() : T() decode les "~e", "~a"...
+    shown = Replace(Replace(Replace(subjectText, vbCr, " "), vbLf, " "), vbTab, " ")
+    If Len(Trim$(shown)) = 0 Then shown = T("(sans objet)", "(no subject)")
+    If Len(shown) > 70 Then shown = Left$(shown, 67) & "..."
+
+    If modNotify.NotifyAction(T("Ce mail attend peut-~xtre une r~eponse", "This mail may expect a reply") & _
+                              vbLf & shown, T("Suivre", "Track"), "TrackSent", token, OFFER_MS, _
+                              T("ou macro TrackSuggestedMail (Alt+F8)", "or macro TrackSuggestedMail (Alt+F8)")) Then
+        modDebugLog.DInfo MOD_NAME, "Proposition de suivi : notification affichee"
+        OfferByToast = True
+    Else
+        DropOffer token
+    End If
+End Function
+
+Private Sub DropOffer(ByVal token As String)
+    On Error Resume Next
+    If mOffers.Exists(token) Then mOffers.Remove token
+    If mOfferSubj.Exists(token) Then mOfferSubj.Remove token
+End Sub
+
+Public Sub TrackSuggested(ByVal token As String)
+    On Error Resume Next
+    If mOffers Is Nothing Then Exit Sub
+    If Not mOffers.Exists(token) Then Exit Sub
+
+    Dim itm As Object, eid As String, subj As String
+    eid = CStr(mOffers(token))
+    subj = CStr(mOfferSubj(token))
+    DropOffer token                          ' une proposition ne sert qu'une fois
+    Set itm = ResolveMail(eid, subj)
+    If itm Is Nothing Then
+        modUi.Toast T("Mail introuvable : suivi non enregistr~e.", "Mail not found: tracking not saved.") & vbLf & _
+                    T("S~electionne-le, puis Marquer pour suivi.", "Select it, then Mark for tracking."), uiWarn, True
+        Exit Sub
+    End If
+    modDebugLog.DInfo MOD_NAME, "Proposition de suivi : Suivre"
+    modMailResponseTracker.RecordSentMailQuick itm
+End Sub
+
+Public Sub TrackSuggestedMail()
+    On Error Resume Next
+    Dim k As Variant, newest As String
+    newest = ""
+    If Not mOffers Is Nothing Then
+        For Each k In mOffers.keys
+            newest = CStr(k)
+        Next k
+    End If
+    If Len(newest) = 0 Then
+        modUi.Toast T("Aucune proposition de suivi ~a reprendre.", "No tracking suggestion to use."), uiInfo
+        Exit Sub
+    End If
+    TrackSuggested newest
+End Sub
+
+'=============================================================================
+' v5.1 (F10-06) : FindMovedItem - repli quand le Move n'a pas rendu le nouvel
+' EntryID : dans le dossier cible note par NoteMoved, le mail de meme objet
+' envoye depuis moins de 30 min (30 elements les plus recents examines).
+'=============================================================================
+Private Function FindMovedItem(ByVal oldEID As String, ByVal subj As String) As Object
+    On Error Resume Next
+    Set FindMovedItem = Nothing
+    If mMovedTo Is Nothing Then Exit Function
+    If Not mMovedTo.Exists(oldEID) Then Exit Function
+
+    Dim ref As String, sep As Long
+    ref = CStr(mMovedTo(oldEID))
+    mMovedTo.Remove oldEID
+    sep = InStr(ref, "|")
+    If sep = 0 Or Len(subj) = 0 Then Exit Function
+
+    Dim fld As Object, itms As Object, itm As Object
+    Dim n As Long, cls As Long, s As String, so As Date
+    Set fld = Application.Session.GetFolderFromID(Left$(ref, sep - 1), Mid$(ref, sep + 1))
+    If fld Is Nothing Then Exit Function
+    Set itms = fld.Items
+    If itms Is Nothing Then Exit Function
+    itms.Sort "[SentOn]", True
+    Set itm = itms.GetFirst
+    Do While Not itm Is Nothing
+        n = n + 1
+        If n > 30 Then Exit Do
+        cls = 0
+        cls = itm.Class
+        s = ""
+        s = CStr(itm.Subject)
+        so = 0
+        so = itm.SentOn
+        If cls = 43 And so > 0 Then
+            If StrComp(s, subj, vbBinaryCompare) = 0 And DateDiff("n", so, Now) <= 30 Then
+                Set FindMovedItem = itm
+                modDebugLog.DInfo MOD_NAME, "ProposeForEntryID : mail retrouve dans le dossier cible"
+                Exit Function
+            End If
+        End If
+        Set itm = Nothing
+        Set itm = itms.GetNext
+    Loop
+End Function
+
+'=============================================================================
+' Normalisation de sujet pour le matching candidat -> capture.
+' On compare en minuscule + trim ; on NE retire PAS les prefixes RE:/TR:
+' car CaptureSentItem voit exactement le meme item que celui evalue a
+' l'ItemSend (meme sujet litteral). La normalisation ne fait que neutraliser
+' la casse et les espaces parasites.
+'=============================================================================
+Private Function NormSubject(ByVal s As String) As String
+    NormSubject = LCase$(Trim$(CStr(s)))
+End Function
+
+'=============================================================================
+' v5.1 (F4-20) : texte compare au scoring = minuscules SANS accents (meme
+' traitement pour l'objet, le corps et les mots-cles).
+'=============================================================================
+Private Function NormText(ByVal s As String) As String
+    NormText = LCase$(modContactCommon.StripAccents(s))
+End Function
+
+'=============================================================================
+' v5.1 (F4-04, choix A) : texte ECRIT par l'utilisateur = debut du corps,
+' jusqu'au premier marqueur d'historique cite (memes reperes que la fonction
+' OwnTextPart du classeur "Suivi des mails"), ou jusqu'a la signature si
+' SignatureTextMarker est defini ; OWN_TEXT_MAX caracteres au plus.
+'=============================================================================
+Private Function OwnTextPart(ByVal txt As String) As String
+    Dim marks As Variant, i As Long, p As Long, cut As Long, sig As String
+    marks = Array(vbLf & "De :", vbLf & "De" & ChrW$(160) & ":", vbLf & "From:", _
+                  "-----Message", "-----Original", "________________", _
+                  " a " & ChrW$(233) & "crit :", " a " & ChrW$(233) & "crit" & ChrW$(160) & ":", _
+                  " wrote:")
+    cut = Len(txt) + 1
+    For i = LBound(marks) To UBound(marks)
+        p = InStr(1, txt, CStr(marks(i)), vbTextCompare)
+        If p > 0 And p < cut Then cut = p
+    Next i
+    sig = Trim$(modConfig.SignatureTextMarker())
+    If Len(sig) > 0 Then
+        p = InStr(1, txt, sig, vbTextCompare)
+        If p > 1 And p < cut Then cut = p
+    End If
+    If cut > OWN_TEXT_MAX + 1 Then cut = OWN_TEXT_MAX + 1
+    OwnTextPart = Left$(txt, cut - 1)
+End Function
+
+'=============================================================================
+' Calcul du score de suspicion (lecture seule).
+'=============================================================================
+Private Function ComputeScore(ByVal Item As Object) As Long
+    ComputeScore = 0
+    On Error Resume Next
+
+    ' v5.1 (F4-04, choix A) : seul le texte ecrit par l'utilisateur compte
+    ' (historique cite et signature exclus) ; (F4-20) comparaison sans
+    ' accents, mots-cles compris (AwaitKeywords).
+    Dim subjectText As String, bodyText As String
+    subjectText = NormText(CStr(Item.subject))
+    bodyText = NormText(OwnTextPart(CStr(Item.body)))
+
+    Dim nbDest As Long, nbExterne As Long, nbMoi As Long
+    CountRecipients Item, nbDest, nbExterne, nbMoi
+
+    If nbDest = 0 Then Exit Function                 ' aucun destinataire
+    If nbDest = nbMoi And nbMoi > 0 Then Exit Function ' a soi-meme uniquement
+
+    Dim score As Long
+    score = 0
+
+    If InStr(subjectText, "?") > 0 Then score = score + 2
+
+    Dim ptsMots As Long
+    ptsMots = 0
+    Dim mots As Variant
+    mots = AwaitKeywords()
+    Dim j As Long
+    For j = LBound(mots) To UBound(mots)
+        Dim mc As String
+        mc = CStr(mots(j))
+        ' v5.1 : un mot-cle vide (separateur "|" en trop dans config.ini)
+        ' correspondrait a tout texte (InStr renvoie 1) : ignore.
+        If Len(mc) > 0 Then
+            If InStr(subjectText, mc) > 0 Or InStr(bodyText, mc) > 0 Then
+                ptsMots = ptsMots + 1
+                If ptsMots >= modConfig.KeywordsCap() Then Exit For
+            End If
+        End If
+    Next j
+    score = score + ptsMots
+
+    If nbExterne > 0 Then score = score + 1
+
+    ComputeScore = score
+End Function
+
+'=============================================================================
+' Compte les destinataires : total (To+Cc), externes, et "moi".
+'=============================================================================
+Private Sub CountRecipients(ByVal Item As Object, _
+                                  ByRef nbDest As Long, _
+                                  ByRef nbExterne As Long, _
+                                  ByRef nbMoi As Long)
+    On Error Resume Next
+    nbDest = 0: nbExterne = 0: nbMoi = 0
+
+    Dim mySmtp As String
+    mySmtp = LCase$(GetMySmtp())
+
+    Dim rcp As Outlook.Recipient
+    For Each rcp In Item.recipients
+        If rcp.Type = olTo Or rcp.Type = olCC Then
+            nbDest = nbDest + 1
+
+            Dim smtp As String, domain As String
+            smtp = LCase$(ResolveSmtp(rcp))
+            domain = ExtractDomain(smtp)
+
+            If Len(mySmtp) > 0 And smtp = mySmtp Then
+                nbMoi = nbMoi + 1
+            End If
+
+            If Len(domain) > 0 Then
+                If Not IsInternalDomain(domain) Then
+                    nbExterne = nbExterne + 1
+                End If
+            End If
+        End If
+    Next rcp
+    On Error GoTo 0
+End Sub
+
+'=============================================================================
+' Helpers SMTP / domaine (autonomes).
+'=============================================================================
+Private Function ResolveSmtp(ByVal rcp As Outlook.Recipient) As String
+    ResolveSmtp = modSmtp.RecipientSmtp(rcp)
+End Function
+
+Private Function ExtractDomain(ByVal smtp As String) As String
+    ExtractDomain = modSmtp.ExtractDomain(smtp)
+End Function
+
+Private Function IsInternalDomain(ByVal domain As String) As Boolean
+    ' Pack v3 (C2) : egalite ou sous-domaine (avant : sous-chaine InStr).
+    IsInternalDomain = modSmtp.IsInternalDomain(domain)
+End Function
+
+Private Function GetMySmtp() As String
+    GetMySmtp = modSmtp.MySmtp()
+End Function
+
+'=============================================================================
+' Init paresseuse des dictionnaires.
+'=============================================================================
+Private Sub EnsureCandidates()
+    If mCandidates Is Nothing Then
+        Set mCandidates = CreateObject("Scripting.Dictionary")
+        mCandidates.CompareMode = 1   ' TextCompare (insensible casse)
+    End If
+End Sub
+
+Private Sub EnsurePending()
+    If mPending Is Nothing Then
+        Set mPending = CreateObject("Scripting.Dictionary")
+        mPending.CompareMode = 0      ' BinaryCompare (EntryID exact)
+    End If
+End Sub
